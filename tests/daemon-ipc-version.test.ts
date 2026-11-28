@@ -6,7 +6,14 @@
  */
 
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import {
   type ServerConfig,
@@ -21,6 +28,7 @@ import {
 import {
   DAEMON_IPC_VERSION,
   isCurrentDaemonIpc,
+  isMcpCliDaemonProcess,
   isProcessRunning,
   readPidFile,
   releaseDaemonFiles,
@@ -68,6 +76,34 @@ async function bindThenKillSocket(socketPath: string): Promise<void> {
   if (!existsSync(socketPath)) {
     throw new Error(`socket inode was removed on stop: ${socketPath}`);
   }
+}
+
+/**
+ * Command line matches `bun run <dir>/daemon.ts --daemon ...` but the process
+ * does not serve MCP. The interval keeps that other process alive until
+ * SIGTERM; this test cannot fake the other process's clock.
+ */
+function spawnMarkedDaemon(): {
+  proc: Bun.Subprocess;
+  cleanup: () => void;
+} {
+  const dir = mkdtempSync(join(tmpdir(), 'mcp-cli-id-'));
+  const script = join(dir, 'daemon.ts');
+  writeFileSync(script, 'setInterval(() => {}, 1e9);\n');
+  const proc = Bun.spawn(
+    ['bun', 'run', script, '--daemon', 'identity', '{}'],
+    {
+      stdout: 'ignore',
+      stderr: 'ignore',
+    },
+  );
+  return {
+    proc,
+    cleanup: () => {
+      proc.kill();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
 }
 
 describe('daemon ipc version', () => {
@@ -200,7 +236,7 @@ describe('daemon ipc version', () => {
     }
   });
 
-  test('config mismatch signals the daemon and leaves its socket name', () => {
+  test('config mismatch does not signal an unrelated pid', () => {
     const name = `ipc-hash-${process.pid}-${Date.now()}`;
     const proc = Bun.spawn(['sleep', '60'], {
       stdout: 'ignore',
@@ -222,10 +258,75 @@ describe('daemon ipc version', () => {
       writeFileSync(socketPath, '');
 
       expect(isDaemonValid(name, config)).toBe(false);
+      expect(isMcpCliDaemonProcess(proc.pid)).toBe(false);
+      expect(isProcessRunning(proc.pid)).toBe(true);
+      expect(proc.exitCode).toBeNull();
       expect(existsSync(socketPath)).toBe(true);
       expect(existsSync(getPidPath(name))).toBe(true);
     } finally {
       proc.kill();
+      removePidFile(name);
+      removeSocketFile(socketPath);
+    }
+  });
+
+  test('a missing framed socket does not signal an unrelated pid', () => {
+    const name = `ipc-missing-${process.pid}-${Date.now()}`;
+    const proc = Bun.spawn(['sleep', '60'], {
+      stdout: 'ignore',
+      stderr: 'ignore',
+    });
+    const socketPath = getSocketPath(name, proc.pid);
+    try {
+      ensureSocketDir();
+      writeFileSync(
+        getPidPath(name),
+        JSON.stringify({
+          pid: proc.pid,
+          configHash: getConfigHash(config),
+          startedAt: new Date().toISOString(),
+          ipcVersion: DAEMON_IPC_VERSION,
+          socketPath,
+        }),
+      );
+
+      expect(isDaemonValid(name, config)).toBe(false);
+      expect(isProcessRunning(proc.pid)).toBe(true);
+      expect(proc.exitCode).toBeNull();
+      expect(existsSync(getPidPath(name))).toBe(false);
+    } finally {
+      proc.kill();
+      removePidFile(name);
+      removeSocketFile(socketPath);
+    }
+  });
+
+  test('config mismatch signals a verified mcp-cli daemon', async () => {
+    const name = `ipc-verified-${process.pid}-${Date.now()}`;
+    const marked = spawnMarkedDaemon();
+    const socketPath = getSocketPath(name, marked.proc.pid);
+    try {
+      ensureSocketDir();
+      writeFileSync(socketPath, '');
+      writeFileSync(
+        getPidPath(name),
+        JSON.stringify({
+          pid: marked.proc.pid,
+          configHash: 'different',
+          startedAt: new Date().toISOString(),
+          ipcVersion: DAEMON_IPC_VERSION,
+          socketPath,
+        }),
+      );
+
+      expect(isMcpCliDaemonProcess(marked.proc.pid)).toBe(true);
+      expect(isDaemonValid(name, config)).toBe(false);
+      await marked.proc.exited;
+      expect(isProcessRunning(marked.proc.pid)).toBe(false);
+      expect(existsSync(socketPath)).toBe(true);
+      expect(existsSync(getPidPath(name))).toBe(true);
+    } finally {
+      marked.cleanup();
       removePidFile(name);
       removeSocketFile(socketPath);
     }

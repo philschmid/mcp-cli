@@ -272,6 +272,31 @@ export function killProcess(pid: number): boolean {
   }
 }
 
+/**
+ * True when `pid` is an mcp-cli daemon this program spawned:
+ * `bun run <path>/daemon.ts --daemon <server> <config>`.
+ * A reused pid does not match. Callers must not signal it.
+ * The command line is not returned or logged; it can embed server config.
+ */
+export function isMcpCliDaemonProcess(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  let args = '';
+  try {
+    const result = Bun.spawnSync({
+      cmd: ['ps', '-p', String(pid), '-o', 'args='],
+      stdout: 'pipe',
+      stderr: 'ignore',
+    });
+    if (result.exitCode !== 0) return false;
+    args = result.stdout.toString();
+  } catch {
+    return false;
+  }
+  return (
+    /(?:^|[\s/\\])daemon\.ts(?:\s|$)/.test(args) && args.includes('--daemon')
+  );
+}
+
 // ============================================================================
 // IPC server
 // ============================================================================

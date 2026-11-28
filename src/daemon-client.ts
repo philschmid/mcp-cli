@@ -17,6 +17,7 @@ import {
   type DaemonRequest,
   type DaemonResponse,
   isCurrentDaemonIpc,
+  isMcpCliDaemonProcess,
   isProcessRunning,
   killProcess,
   readLegacyPidFile,
@@ -176,7 +177,7 @@ export function isDaemonValid(
     debug(
       `[daemon-client] IPC version mismatch for ${serverName}, replacing daemon`,
     );
-    killProcess(pidInfo.pid);
+    signalVerifiedDaemon(pidInfo.pid);
     return false;
   }
 
@@ -186,14 +187,14 @@ export function isDaemonValid(
     debug(
       `[daemon-client] Config hash mismatch for ${serverName}, killing old daemon`,
     );
-    killProcess(pidInfo.pid);
+    signalVerifiedDaemon(pidInfo.pid);
     return false;
   }
 
   const socketPath = resolveDaemonSocketPath(serverName, pidInfo);
   if (!existsSync(socketPath)) {
     debug(`[daemon-client] Socket missing for ${serverName}, cleaning up`);
-    killProcess(pidInfo.pid);
+    signalVerifiedDaemon(pidInfo.pid);
     if (readPidFile(serverName)?.pid === pidInfo.pid) {
       removePidFile(serverName);
     }
@@ -201,6 +202,15 @@ export function isDaemonValid(
   }
 
   return true;
+}
+
+/**
+ * Signal a framed daemon we can identify from its command line.
+ * `kill(pid, 0)` is not identity: the pid may have been reused.
+ */
+function signalVerifiedDaemon(pid: number): void {
+  if (!isMcpCliDaemonProcess(pid)) return;
+  killProcess(pid);
 }
 
 /**
