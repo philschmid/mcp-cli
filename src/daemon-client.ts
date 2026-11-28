@@ -4,8 +4,8 @@
  * Handles spawning daemons, detecting stale connections, and forwarding requests.
  */
 
-import { existsSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   type ServerConfig,
   debug,
@@ -25,6 +25,7 @@ import {
   releaseStalePidFile,
   removeLegacyDaemonFiles,
   removePidFile,
+  removeSocketFile,
   resolveDaemonSocketPath,
   stopLegacyDaemon,
 } from './daemon.js';
@@ -145,8 +146,9 @@ export function isDaemonValid(
   const pidInfo = readPidFile(serverName);
 
   // A pre-framing daemon unlinks `{name}.sock` and `{name}.pid` when it
-  // finishes exiting. Signal it and leave those names alone. Framed daemons
-  // do not bind them, so the late unlink cannot delete the replacement.
+  // exits. Do not signal the recorded pid: it may have been reused. If that
+  // process is already gone, delete only those legacy names. Framed daemons
+  // do not bind them, so a late unlink cannot delete the replacement.
   stopLegacyDaemon(serverName);
 
   // No PID file = no daemon
@@ -399,6 +401,108 @@ export function legacyServerNameFromPidFile(file: string): string {
 }
 
 /**
+ * Paths whose parent is exactly `dir`. A scan may walk into children;
+ * `ipc1/*.sock` is not a flat legacy socket, and a nested path is not a
+ * framed socket.
+ */
+function filesDirectlyIn(dir: string, matches: string[]): string[] {
+  const root = resolve(dir);
+  const files: string[] = [];
+  for (const match of matches) {
+    const absolute = resolve(dir, match);
+    if (dirname(absolute) === root) {
+      files.push(absolute);
+    }
+  }
+  return files;
+}
+
+/**
+ * `*.sock` entries directly in `dir`. `Bun.Glob` does not yield socket
+ * inodes, so this is a directory listing. It does not descend: a nested
+ * path is not a framed socket, and `ipc1/*.sock` is not a legacy flat socket.
+ */
+function socketPathsIn(dir: string): string[] {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return filesDirectlyIn(
+    dir,
+    names.filter((name) => name.endsWith('.sock')),
+  );
+}
+
+/**
+ * True when a Unix socket accepts a connection. One probe gives up after
+ * 200ms so a dead inode cannot hang the sweep. Never signals a process.
+ */
+function socketAcceptsConnection(socketPath: string): Promise<boolean> {
+  const { promise, resolve } = Promise.withResolvers<boolean>();
+  let settled = false;
+  const finish = (alive: boolean) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    resolve(alive);
+  };
+  const timer = setTimeout(() => finish(false), 200);
+  try {
+    Bun.connect({
+      unix: socketPath,
+      socket: {
+        open(socket) {
+          finish(true);
+          try {
+            socket.end();
+          } catch {
+            // Ignore
+          }
+        },
+        data() {},
+        error() {
+          finish(false);
+        },
+        connectError() {
+          finish(false);
+        },
+      },
+    }).catch(() => finish(false));
+  } catch {
+    finish(false);
+  }
+  return promise;
+}
+
+/**
+ * Socket paths named by a still-running pid record in `pidFiles`.
+ */
+function socketsOwnedByRunningPids(pidFiles: string[]): Set<string> {
+  const live = new Set<string>();
+  for (const pidFile of pidFiles) {
+    let info: { pid?: unknown; socketPath?: unknown };
+    try {
+      info = JSON.parse(readFileSync(pidFile, 'utf8')) as {
+        pid?: unknown;
+        socketPath?: unknown;
+      };
+    } catch {
+      continue;
+    }
+    if (typeof info.pid !== 'number' || typeof info.socketPath !== 'string') {
+      continue;
+    }
+    if (!isProcessRunning(info.pid)) {
+      continue;
+    }
+    live.add(resolve(info.socketPath));
+  }
+  return live;
+}
+
+/**
  * Clean up any orphaned daemon processes and sockets
  * Call this on CLI startup
  */
@@ -430,6 +534,37 @@ export async function cleanupOrphanedDaemons(): Promise<void> {
         );
         removeLegacyDaemonFiles(serverName);
       }
+    }
+
+    if (existsSync(ipcDir)) {
+      const pidFiles = filesDirectlyIn(
+        ipcDir,
+        await Array.fromAsync(new Bun.Glob('*.pid').scan(ipcDir)),
+      );
+      const liveSockets = socketsOwnedByRunningPids(pidFiles);
+      const framedSockets = socketPathsIn(ipcDir);
+      for (const socketPath of framedSockets) {
+        if (liveSockets.has(resolve(socketPath))) {
+          continue;
+        }
+        if (await socketAcceptsConnection(socketPath)) {
+          continue;
+        }
+        removeSocketFile(socketPath);
+      }
+    }
+
+    const legacySockets = socketPathsIn(socketDir);
+    for (const socketPath of legacySockets) {
+      const serverName = basename(socketPath).slice(0, -'.sock'.length);
+      const legacy = readLegacyPidFile(serverName);
+      if (legacy && isProcessRunning(legacy.pid)) {
+        continue;
+      }
+      if (await socketAcceptsConnection(socketPath)) {
+        continue;
+      }
+      removeSocketFile(socketPath);
     }
   } catch {
     // Ignore errors during cleanup scan

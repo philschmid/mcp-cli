@@ -214,9 +214,11 @@ export function removeLegacyDaemonFiles(serverName: string): void {
 }
 
 /**
- * Signal a pre-framing daemon to exit. Do not unlink its files here: that
- * process deletes `{name}.sock` and `{name}.pid` itself, and those names
- * must not be the live framed socket.
+ * Drop pre-framing files when the recorded pid is already dead. A live pid
+ * is left alone: the number may have been reused, so this function does not
+ * signal it or unlink files a running process may still own. The old daemon
+ * exits on idle timeout or when the user stops it, and that exit unlinks
+ * only `{name}.sock` and `{name}.pid`.
  */
 export function stopLegacyDaemon(serverName: string): void {
   const info = readLegacyPidFile(serverName);
@@ -225,7 +227,6 @@ export function stopLegacyDaemon(serverName: string): void {
   }
 
   if (isProcessRunning(info.pid)) {
-    killProcess(info.pid);
     return;
   }
 

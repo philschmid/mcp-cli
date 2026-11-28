@@ -1,12 +1,13 @@
 /**
  * Pid files from before newline framing have no ipcVersion and use
- * `{name}.sock`. A still-running daemon with that file must be signaled,
- * not reused, and its exit unlink must not share the framed socket path.
+ * `{name}.sock`. A still-running process recorded there is left alone:
+ * the pid may have been reused, so this version does not signal it.
+ * Its exit unlink must not share the framed socket path.
  */
 
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import {
   type ServerConfig,
   getDaemonIpcDir,
@@ -31,6 +32,7 @@ import {
   writePidFile,
 } from '../src/daemon';
 import {
+  cleanupOrphanedDaemons,
   isDaemonValid,
   legacyServerNameFromPidFile,
   sendDaemonRequest,
@@ -41,6 +43,31 @@ const config: ServerConfig = { command: 'true', args: ['ipc-version-test'] };
 function ensureSocketDir(): void {
   mkdirSync(getSocketDir(), { recursive: true, mode: 0o700 });
   mkdirSync(getDaemonIpcDir(), { recursive: true, mode: 0o700 });
+}
+
+const deadSocketScript =
+  'Bun.listen({ unix: process.env.SOCK, socket: { data() {} } }); console.log("ready"); setInterval(() => {}, 1e9);';
+
+async function bindThenKillSocket(socketPath: string): Promise<void> {
+  const proc = Bun.spawn(['bun', '-e', deadSocketScript], {
+    env: { ...process.env, SOCK: socketPath },
+    stdout: 'pipe',
+    stderr: 'ignore',
+  });
+  const reader = proc.stdout.getReader();
+  const { value, done } = await reader.read();
+  reader.releaseLock();
+  const text = done || !value ? '' : new TextDecoder().decode(value);
+  if (!text.includes('ready') || !existsSync(socketPath)) {
+    proc.kill('SIGKILL');
+    await proc.exited;
+    throw new Error(`listener did not bind ${socketPath}: ${text}`);
+  }
+  proc.kill('SIGKILL');
+  await proc.exited;
+  if (!existsSync(socketPath)) {
+    throw new Error(`socket inode was removed on stop: ${socketPath}`);
+  }
 }
 
 describe('daemon ipc version', () => {
@@ -91,7 +118,7 @@ describe('daemon ipc version', () => {
     }
   });
 
-  test('a running pre-framing daemon is signaled without deleting framed files', async () => {
+  test('a running pre-framing daemon is left alone without deleting framed files', async () => {
     const name = `ipc-old-${process.pid}-${Date.now()}`;
     const proc = Bun.spawn(['sleep', '60'], {
       stdout: 'ignore',
@@ -100,6 +127,8 @@ describe('daemon ipc version', () => {
     const legacyPid = getLegacyPidPath(name);
     const legacySock = getLegacySocketPath(name);
     const framedSock = getSocketPath(name, process.pid);
+    let listener: { stop: (closeActiveConnections?: boolean) => void } | null =
+      null;
     try {
       ensureSocketDir();
       writeFileSync(
@@ -107,20 +136,64 @@ describe('daemon ipc version', () => {
         JSON.stringify({
           pid: proc.pid,
           configHash: getConfigHash(config),
-          startedAt: new Date().toISOString(),
+          startedAt: new Date(0).toISOString(),
+        }),
+      );
+      listener = Bun.listen({
+        unix: legacySock,
+        socket: {
+          data() {},
+        },
+      });
+      writeFileSync(framedSock, 'framed');
+
+      expect(isDaemonValid(name, config)).toBe(false);
+      expect(isProcessRunning(proc.pid)).toBe(true);
+      expect(proc.exitCode).toBeNull();
+      expect(existsSync(framedSock)).toBe(true);
+      expect(existsSync(legacyPid)).toBe(true);
+      expect(existsSync(legacySock)).toBe(true);
+    } finally {
+      proc.kill();
+      listener?.stop(true);
+      removeLegacyDaemonFiles(name);
+      removeSocketFile(framedSock);
+      removePidFile(name);
+    }
+  });
+
+  test('a dead pre-framing pid is removed without touching framed files', async () => {
+    const name = `ipc-dead-${process.pid}-${Date.now()}`;
+    const proc = Bun.spawn(['sleep', '60'], {
+      stdout: 'ignore',
+      stderr: 'ignore',
+    });
+    proc.kill();
+    await proc.exited;
+    const legacyPid = getLegacyPidPath(name);
+    const legacySock = getLegacySocketPath(name);
+    const framedSock = getSocketPath(name, process.pid);
+    const framedPid = getPidPath(name);
+    try {
+      ensureSocketDir();
+      writeFileSync(
+        legacyPid,
+        JSON.stringify({
+          pid: proc.pid,
+          configHash: getConfigHash(config),
+          startedAt: new Date(0).toISOString(),
         }),
       );
       writeFileSync(legacySock, '');
       writeFileSync(framedSock, 'framed');
+      writeFileSync(framedPid, 'framed');
 
       expect(isDaemonValid(name, config)).toBe(false);
-      await proc.exited;
-      expect(isProcessRunning(proc.pid)).toBe(false);
+      expect(existsSync(legacyPid)).toBe(false);
+      expect(existsSync(legacySock)).toBe(false);
       expect(existsSync(framedSock)).toBe(true);
-      expect(existsSync(legacySock)).toBe(true);
-      expect(existsSync(legacyPid)).toBe(true);
+      expect(existsSync(framedPid)).toBe(true);
     } finally {
-      proc.kill();
       removeLegacyDaemonFiles(name);
       removeSocketFile(framedSock);
       removePidFile(name);
@@ -316,4 +389,124 @@ describe('daemon ipc version', () => {
       removeLegacyDaemonFiles(legacyName);
     }
   });
+
+  test('orphan cleanup reaps dead sockets and keeps a live framed daemon', async () => {
+    const name = `reap-${process.pid}-${Date.now()}`;
+    const holder = Bun.spawn(['sleep', '60'], {
+      stdout: 'ignore',
+      stderr: 'ignore',
+    });
+    const liveSocket = getSocketPath(name, holder.pid);
+    const deadSocket = getSocketPath(`${name}-dead`, holder.pid);
+    const heldName = `${name}-held`;
+    const heldSocket = getSocketPath(heldName, holder.pid);
+    const nestedDir = join(getDaemonIpcDir(), `nested-${name}`);
+    const nestedSocket = join(nestedDir, 'orphan.sock');
+    const legacyName = `${name}-live`;
+    const legacyLive = getLegacySocketPath(legacyName);
+    const legacyDeadName = `${name}-dead`;
+    const legacyDead = getLegacySocketPath(legacyDeadName);
+    let ipc: { stop: () => void } | null = null;
+    let unowned: { stop: () => void } | null = null;
+    const unownedSocket = getSocketPath(`${name}-unowned`, process.pid);
+    try {
+      ensureSocketDir();
+      mkdirSync(nestedDir, { recursive: true, mode: 0o700 });
+      writeFileSync(nestedSocket, '');
+      writeFileSync(legacyLive, 'legacy-live');
+      writeFileSync(
+        getLegacyPidPath(legacyName),
+        JSON.stringify({
+          pid: holder.pid,
+          configHash: 'legacy',
+          startedAt: new Date(0).toISOString(),
+        }),
+      );
+      ipc = startDaemonIpcServer(liveSocket, async (data) => {
+        const request = JSON.parse(data.toString('utf8')) as {
+          id: string;
+          args?: { blob?: string };
+        };
+        return {
+          id: request.id,
+          success: true,
+          data: request.args?.blob ?? null,
+        };
+      });
+      writeFileSync(
+        getPidPath(name),
+        JSON.stringify({
+          pid: holder.pid,
+          configHash: getConfigHash(config),
+          startedAt: new Date().toISOString(),
+          ipcVersion: DAEMON_IPC_VERSION,
+          socketPath: liveSocket,
+        }),
+      );
+      writeFileSync(heldSocket, 'held');
+      writeFileSync(
+        getPidPath(heldName),
+        JSON.stringify({
+          pid: holder.pid,
+          configHash: 'held',
+          startedAt: new Date(0).toISOString(),
+          ipcVersion: DAEMON_IPC_VERSION,
+          socketPath: heldSocket,
+        }),
+      );
+
+      await bindThenKillSocket(deadSocket);
+      await bindThenKillSocket(legacyDead);
+      unowned = startDaemonIpcServer(unownedSocket, async (data) => {
+        const request = JSON.parse(data.toString('utf8')) as { id: string };
+        return { id: request.id, success: true, data: 'still-listening' };
+      });
+
+      await cleanupOrphanedDaemons();
+
+      expect(existsSync(deadSocket)).toBe(false);
+      expect(existsSync(legacyDead)).toBe(false);
+      expect(existsSync(liveSocket)).toBe(true);
+      expect(existsSync(unownedSocket)).toBe(true);
+      expect(existsSync(heldSocket)).toBe(true);
+      expect(existsSync(getPidPath(heldName))).toBe(true);
+      expect(existsSync(legacyLive)).toBe(true);
+      expect(existsSync(getLegacyPidPath(legacyName))).toBe(true);
+      expect(existsSync(nestedSocket)).toBe(true);
+      expect(isProcessRunning(holder.pid)).toBe(true);
+      expect(holder.exitCode).toBeNull();
+
+      const unownedResponse = await sendDaemonRequest(unownedSocket, {
+        id: 'unowned',
+        type: 'ping',
+      });
+      expect(unownedResponse.success).toBe(true);
+      expect(unownedResponse.data).toBe('still-listening');
+
+      const blob = 'z'.repeat(120_000);
+      expect(blob.length).toBeGreaterThan(8192);
+      const response = await sendDaemonRequest(liveSocket, {
+        id: 'reap',
+        type: 'callTool',
+        toolName: 'comment',
+        args: { blob },
+      });
+      expect(response.success).toBe(true);
+      expect(response.data).toBe(blob);
+    } finally {
+      holder.kill();
+      ipc?.stop();
+      unowned?.stop();
+      removePidFile(name);
+      removePidFile(heldName);
+      removeSocketFile(liveSocket);
+      removeSocketFile(heldSocket);
+      removeSocketFile(unownedSocket);
+      removeSocketFile(deadSocket);
+      removeSocketFile(nestedSocket);
+      rmSync(nestedDir, { recursive: true, force: true });
+      removeLegacyDaemonFiles(legacyName);
+      removeLegacyDaemonFiles(legacyDeadName);
+    }
+  }, 15000);
 });

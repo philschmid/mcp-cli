@@ -1,10 +1,11 @@
 /**
- * A pre-framing daemon unlinks `{name}.sock` and `{name}.pid` after SIGTERM,
- * and that handler can run after the replacement is already listening.
+ * A pre-framing daemon unlinks `{name}.sock` and `{name}.pid` after it exits.
+ * This version does not signal that process: the pid may have been reused.
+ * The test sends SIGTERM itself, and that handler can run after the
+ * replacement is already listening.
  * The framed socket must still accept a request once the old process exits.
  * A pre-framing server named `{name}.ipc1` must not share that pid file:
- * signaling it must not stop `{name}`, and its exit unlink must leave
- * `{name}` discoverable through the pid file.
+ * stopping it must leave `{name}` discoverable through the pid file.
  *
  * IPC requests use the default 5s client timeout.
  */
@@ -109,6 +110,7 @@ describe('daemon replacement', () => {
 
       expect(isDaemonValid(name, config)).toBe(false);
       expect(isProcessRunning(proc.pid)).toBe(true);
+      expect(proc.exitCode).toBeNull();
 
       writePidFile(name, getConfigHash(config), framed);
       ipc = startDaemonIpcServer(framed, async (data) => {
@@ -131,6 +133,8 @@ describe('daemon replacement', () => {
       expect(first.success).toBe(true);
       expect(first.data).toBe(blob);
 
+      expect(isProcessRunning(proc.pid)).toBe(true);
+      proc.kill();
       const code = await proc.exited;
       expect(code).toBe(0);
       expect(existsSync(legacySock)).toBe(false);
@@ -216,8 +220,12 @@ describe('daemon replacement', () => {
       expect(getPidPath(name)).not.toBe(legacyPid);
       expect(isDaemonValid(legacyName, config)).toBe(false);
       expect(isProcessRunning(holder.pid)).toBe(true);
+      expect(holder.exitCode).toBeNull();
+      expect(isProcessRunning(proc.pid)).toBe(true);
+      expect(proc.exitCode).toBeNull();
       expect(readPidFile(name)?.pid).toBe(holder.pid);
 
+      proc.kill();
       const code = await proc.exited;
       expect(code).toBe(0);
       expect(existsSync(legacyPid)).toBe(false);

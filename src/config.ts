@@ -288,8 +288,9 @@ export function getSocketDir(): string {
  * Framed files are not those names. They live in `{socketDir}/ipc{version}/`
  * and the filename is a fixed-width hash of the server name, not the name
  * itself. Otherwise `getPidPath("alpha")` is `alpha.ipc1.pid`, which is also
- * `getLegacyPidPath("alpha.ipc1")`: checking the latter sends SIGTERM to the
- * former, and the old process's exit unlink deletes the new pid file.
+ * `getLegacyPidPath("alpha.ipc1")`, and the old process's exit unlink
+ * deletes the new pid file. This version does not signal the pid recorded
+ * in a pre-framing file.
  * Embedding the raw name also makes an 88-byte server name bindable on the
  * legacy path (110 bytes on this host) and `Failed to listen` on the framed
  * path (121 bytes). `sockaddr_un.sun_path` is 104 bytes including NUL.
@@ -315,8 +316,9 @@ function daemonIpcId(serverName: string): string {
 }
 
 /**
- * Socket path of a pre-framing daemon. Still used to signal that process.
- * Do not bind a framed daemon here.
+ * Socket path of a pre-framing daemon. That process unlinks only this name
+ * on exit. This version does not signal the recorded pid. Do not bind a
+ * framed daemon here.
  */
 export function getLegacySocketPath(serverName: string): string {
   return join(getSocketDir(), `${serverName}.sock`);
