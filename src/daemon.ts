@@ -28,6 +28,14 @@ import {
   getSocketDir,
   getSocketPath,
 } from './config.js';
+import {
+  FrameDecoder,
+  MAX_FRAME_BYTES,
+  type WriteQueue,
+  encodeMessage,
+  enqueueFrame,
+  flushFrames,
+} from './framed-socket.js';
 
 // ============================================================================
 // Types
@@ -148,6 +156,136 @@ export function killProcess(pid: number): boolean {
 }
 
 // ============================================================================
+// IPC server
+// ============================================================================
+
+/**
+ * Unix socket server that reads one newline-delimited request at a time and
+ * writes newline-delimited responses, including when the kernel splits them.
+ */
+export function startDaemonIpcServer(
+  socketPath: string,
+  handleRequest: (data: Buffer) => Promise<DaemonResponse>,
+  options?: { maxFrameBytes?: number; label?: string },
+): { stop: () => void } {
+  const maxFrameBytes = options?.maxFrameBytes ?? MAX_FRAME_BYTES;
+  const label = options?.label ?? 'ipc';
+  const pendingWrites = new Map<unknown, WriteQueue>();
+  const decoders = new Map<unknown, FrameDecoder>();
+  const closeAfterFlush = new Set<unknown>();
+  const active = new Set<{ end: () => void }>();
+
+  const drop = (socket: unknown) => {
+    active.delete(socket as { end: () => void });
+    pendingWrites.delete(socket);
+    decoders.delete(socket);
+    closeAfterFlush.delete(socket);
+  };
+
+  const endIfFlushed = (socket: { end: () => void }) => {
+    if (!closeAfterFlush.has(socket)) return;
+    if (pendingWrites.has(socket)) return;
+    closeAfterFlush.delete(socket);
+    try {
+      socket.end();
+    } catch {
+      // Ignore
+    }
+  };
+
+  const fail = (
+    socket: {
+      write(data: Buffer): number;
+      end(): void;
+    },
+    code: string,
+    message: string,
+    close: boolean,
+  ) => {
+    enqueueFrame(
+      socket,
+      encodeMessage({
+        id: 'unknown',
+        success: false,
+        error: { code, message },
+      } satisfies DaemonResponse),
+      pendingWrites,
+    );
+    if (!close) return;
+    closeAfterFlush.add(socket);
+    endIfFlushed(socket);
+  };
+
+  const server = Bun.listen({
+    unix: socketPath,
+    socket: {
+      open(socket) {
+        active.add(socket);
+        decoders.set(socket, new FrameDecoder(maxFrameBytes));
+        debug(`[daemon:${label}] Client connected`);
+      },
+      data(socket, data) {
+        // Return before awaiting the MCP server. Bun will not read the
+        // child pipe while this callback's promise is pending, so an
+        // awaited tools/call never receives its response.
+        const decoder = decoders.get(socket);
+        if (!decoder) return;
+        const { frames, overflow } = decoder.push(data);
+        for (const frame of frames) {
+          void handleRequest(frame).then(
+            (response) => {
+              enqueueFrame(socket, encodeMessage(response), pendingWrites);
+            },
+            (error: unknown) => {
+              const message =
+                error instanceof Error ? error.message : String(error);
+              fail(socket, 'EXECUTION_ERROR', message, false);
+            },
+          );
+        }
+        if (!overflow) return;
+        decoders.delete(socket);
+        fail(
+          socket,
+          'INVALID_REQUEST',
+          `Message exceeds ${maxFrameBytes} bytes`,
+          true,
+        );
+      },
+      drain(socket) {
+        flushFrames(socket, pendingWrites);
+        endIfFlushed(socket);
+      },
+      close(socket) {
+        drop(socket);
+        debug(`[daemon:${label}] Client disconnected`);
+      },
+      error(socket, error) {
+        debug(`[daemon:${label}] Socket error: ${error.message}`);
+        drop(socket);
+      },
+    },
+  });
+
+  return {
+    stop() {
+      for (const conn of active) {
+        try {
+          conn.end();
+        } catch {
+          // Ignore
+        }
+      }
+      active.clear();
+      pendingWrites.clear();
+      decoders.clear();
+      closeAfterFlush.clear();
+      server.stop(true);
+    },
+  };
+}
+
+// ============================================================================
 // Daemon Worker
 // ============================================================================
 
@@ -164,8 +302,7 @@ export async function runDaemon(
 
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let mcpClient: ConnectedClient | null = null;
-  let server: ReturnType<typeof Bun.listen> | null = null;
-  const activeConnections = new Set<unknown>();
+  let ipc: { stop: () => void } | null = null;
 
   // Cleanup function
   const cleanup = async () => {
@@ -175,16 +312,6 @@ export async function runDaemon(
       clearTimeout(idleTimer);
       idleTimer = null;
     }
-
-    // Close all active socket connections
-    for (const conn of activeConnections) {
-      try {
-        (conn as { end: () => void }).end();
-      } catch {
-        // Ignore
-      }
-    }
-    activeConnections.clear();
 
     // Close MCP connection
     if (mcpClient) {
@@ -197,13 +324,13 @@ export async function runDaemon(
     }
 
     // Close socket server
-    if (server) {
+    if (ipc) {
       try {
-        server.stop();
+        ipc.stop();
       } catch {
         // Ignore
       }
-      server = null;
+      ipc = null;
     }
 
     // Clean up files
@@ -348,26 +475,8 @@ export async function runDaemon(
 
   // Start Unix socket server
   try {
-    server = Bun.listen({
-      unix: socketPath,
-      socket: {
-        open(socket) {
-          activeConnections.add(socket);
-          debug(`[daemon:${serverName}] Client connected`);
-        },
-        async data(socket, data) {
-          const response = await handleRequest(data);
-          socket.write(`${JSON.stringify(response)}\n`);
-        },
-        close(socket) {
-          activeConnections.delete(socket);
-          debug(`[daemon:${serverName}] Client disconnected`);
-        },
-        error(socket, error) {
-          debug(`[daemon:${serverName}] Socket error: ${error.message}`);
-          activeConnections.delete(socket);
-        },
-      },
+    ipc = startDaemonIpcServer(socketPath, handleRequest, {
+      label: serverName,
     });
 
     debug(`[daemon:${serverName}] Listening on ${socketPath}`);

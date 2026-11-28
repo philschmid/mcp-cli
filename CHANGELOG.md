@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **Daemon Unix socket framing** - Requests and responses are newline-delimited JSON and are reassembled when the kernel splits them. Partial writes continue from `drain`. Tool calls larger than the Unix socket buffer (8KB on macOS) no longer fail with `Invalid JSON` before reaching the MCP server. A single frame is capped at 32MB; a connection that closes mid-frame drops the partial message.
+- Daemon IPC honors `MCP_TIMEOUT` (default 30 minutes), matching direct tool calls, instead of a hard-coded 5 second limit.
+- The daemon inherits stderr, and the parent releases the ready-handshake stdout pipe, so an unread pipe cannot block the daemon or keep the CLI alive.
+
 ## [0.3.0] - 2026-01-22
 
 ### Added

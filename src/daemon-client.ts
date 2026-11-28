@@ -12,6 +12,7 @@ import {
   getConfigHash,
   getSocketDir,
   getSocketPath,
+  getTimeoutMs,
 } from './config.js';
 import {
   type DaemonRequest,
@@ -22,6 +23,13 @@ import {
   removePidFile,
   removeSocketFile,
 } from './daemon.js';
+import {
+  FrameDecoder,
+  type WriteQueue,
+  encodeMessage,
+  enqueueFrame,
+  flushFrames,
+} from './framed-socket.js';
 
 // ============================================================================
 // Daemon Connection
@@ -51,44 +59,75 @@ function generateRequestId(): string {
 /**
  * Send a request to the daemon and wait for response
  */
-async function sendRequest(
+export async function sendDaemonRequest(
   socketPath: string,
   request: DaemonRequest,
+  timeoutMs: number = getTimeoutMs(),
 ): Promise<DaemonResponse> {
-  return new Promise((resolve, reject) => {
-    const socket = Bun.connect({
-      unix: socketPath,
-      socket: {
-        open(socket) {
-          socket.write(JSON.stringify(request));
-        },
-        data(socket, data) {
-          try {
-            const response = JSON.parse(data.toString().trim());
-            socket.end();
-            resolve(response);
-          } catch (err) {
-            socket.end();
-            reject(new Error('Invalid response from daemon'));
-          }
-        },
-        error(socket, error) {
-          reject(error);
-        },
-        close() {
-          // Connection closed
-        },
-        connectError(socket, error) {
-          reject(error);
-        },
-      },
-    });
+  const { promise, resolve, reject } = Promise.withResolvers<DaemonResponse>();
+  const decoder = new FrameDecoder();
+  const pendingWrites = new Map<unknown, WriteQueue>();
+  let settled = false;
+  let current: { end: () => void } | null = null;
+  const timer = setTimeout(() => {
+    finish(() => reject(new Error('Daemon request timeout')));
+  }, timeoutMs);
+  function finish(fn: () => void): void {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    try {
+      current?.end();
+    } catch {
+      // Ignore
+    }
+    fn();
+  }
 
-    // Timeout after 5 seconds (fast fallback to direct connection)
-    setTimeout(() => {
-      reject(new Error('Daemon request timeout'));
-    }, 5000);
+  Bun.connect({
+    unix: socketPath,
+    socket: {
+      open(socket) {
+        current = socket;
+        try {
+          enqueueFrame(socket, encodeMessage(request), pendingWrites);
+        } catch (error) {
+          finish(() => reject(error));
+        }
+      },
+      data(_socket, data) {
+        const { frames, overflow } = decoder.push(data);
+        if (overflow) {
+          finish(() => reject(new Error('Daemon response exceeds size limit')));
+          return;
+        }
+        if (frames.length === 0) return;
+        try {
+          const response = JSON.parse(
+            frames[0].toString('utf8'),
+          ) as DaemonResponse;
+          finish(() => resolve(response));
+        } catch {
+          finish(() => reject(new Error('Invalid response from daemon')));
+        }
+      },
+      drain(socket) {
+        flushFrames(socket, pendingWrites);
+      },
+      error(_socket, error) {
+        finish(() => reject(error));
+      },
+      close() {
+        finish(() => reject(new Error('Daemon connection closed')));
+      },
+      connectError(_socket, error) {
+        finish(() => reject(error));
+      },
+    },
+  }).catch((error) => {
+    finish(() => reject(error));
   });
+  return promise;
 }
 
 /**
@@ -153,13 +192,24 @@ async function spawnDaemon(
   const proc = Bun.spawn({
     cmd: ['bun', 'run', daemonScript, '--daemon', serverName, configJson],
     stdout: 'pipe',
-    stderr: 'pipe',
+    // An unread stderr pipe fills and blocks the daemon once MCP logs exceed it.
+    stderr: 'inherit',
     env: { ...process.env },
   });
 
   // Wait for daemon to signal readiness or fail
   return new Promise((resolve) => {
     let resolved = false;
+    const spawnTimer = setTimeout(() => {
+      debug(`[daemon-client] Daemon spawn timeout for ${serverName}`);
+      finish(false);
+    }, 5000);
+    function finish(ok: boolean): void {
+      if (resolved) return;
+      resolved = true;
+      clearTimeout(spawnTimer);
+      resolve(ok);
+    }
 
     const reader = proc.stdout.getReader();
 
@@ -167,50 +217,33 @@ async function spawnDaemon(
       try {
         const { value, done } = await reader.read();
         if (done) {
-          if (!resolved) {
-            resolved = true;
-            resolve(false);
-          }
+          finish(false);
           return;
         }
 
         const text = new TextDecoder().decode(value);
         if (text.includes('DAEMON_READY')) {
-          if (!resolved) {
-            resolved = true;
-            // Don't await the process, let it run detached
-            proc.unref();
-            resolve(true);
-          }
+          // Release stdout so the open pipe cannot keep the CLI alive after
+          // the result, and cannot fill up and stall the daemon.
+          void reader.cancel().catch(() => {});
+          proc.unref();
+          finish(true);
         } else {
           // Keep reading
           checkReady();
         }
       } catch {
-        if (!resolved) {
-          resolved = true;
-          resolve(false);
-        }
+        finish(false);
       }
     };
 
     checkReady();
 
-    // Timeout after 5 seconds (fast fallback to direct connection)
-    setTimeout(() => {
-      if (!resolved) {
-        resolved = true;
-        debug(`[daemon-client] Daemon spawn timeout for ${serverName}`);
-        resolve(false);
-      }
-    }, 5000);
-
     // Check for early exit
     proc.exited.then((code) => {
-      if (!resolved && code !== 0) {
-        resolved = true;
+      if (code !== 0) {
         debug(`[daemon-client] Daemon exited with code ${code}`);
-        resolve(false);
+        finish(false);
       }
     });
   });
@@ -247,7 +280,7 @@ export async function getDaemonConnection(
 
   // Test connection with ping
   try {
-    const pingResponse = await sendRequest(socketPath, {
+    const pingResponse = await sendDaemonRequest(socketPath, {
       id: generateRequestId(),
       type: 'ping',
     });
@@ -270,7 +303,7 @@ export async function getDaemonConnection(
     serverName,
 
     async listTools(): Promise<unknown> {
-      const response = await sendRequest(socketPath, {
+      const response = await sendDaemonRequest(socketPath, {
         id: generateRequestId(),
         type: 'listTools',
       });
@@ -286,7 +319,7 @@ export async function getDaemonConnection(
       toolName: string,
       args: Record<string, unknown>,
     ): Promise<unknown> {
-      const response = await sendRequest(socketPath, {
+      const response = await sendDaemonRequest(socketPath, {
         id: generateRequestId(),
         type: 'callTool',
         toolName,
@@ -301,7 +334,7 @@ export async function getDaemonConnection(
     },
 
     async getInstructions(): Promise<string | undefined> {
-      const response = await sendRequest(socketPath, {
+      const response = await sendDaemonRequest(socketPath, {
         id: generateRequestId(),
         type: 'getInstructions',
       });
