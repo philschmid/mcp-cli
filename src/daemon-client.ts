@@ -12,7 +12,6 @@ import {
   getConfigHash,
   getSocketDir,
   getSocketPath,
-  getTimeoutMs,
 } from './config.js';
 import {
   type DaemonRequest,
@@ -62,7 +61,7 @@ function generateRequestId(): string {
 export async function sendDaemonRequest(
   socketPath: string,
   request: DaemonRequest,
-  timeoutMs: number = getTimeoutMs(),
+  timeoutMs = 5000,
 ): Promise<DaemonResponse> {
   const { promise, resolve, reject } = Promise.withResolvers<DaemonResponse>();
   const decoder = new FrameDecoder();
@@ -192,24 +191,13 @@ async function spawnDaemon(
   const proc = Bun.spawn({
     cmd: ['bun', 'run', daemonScript, '--daemon', serverName, configJson],
     stdout: 'pipe',
-    // An unread stderr pipe fills and blocks the daemon once MCP logs exceed it.
-    stderr: 'inherit',
+    stderr: 'pipe',
     env: { ...process.env },
   });
 
   // Wait for daemon to signal readiness or fail
   return new Promise((resolve) => {
     let resolved = false;
-    const spawnTimer = setTimeout(() => {
-      debug(`[daemon-client] Daemon spawn timeout for ${serverName}`);
-      finish(false);
-    }, 5000);
-    function finish(ok: boolean): void {
-      if (resolved) return;
-      resolved = true;
-      clearTimeout(spawnTimer);
-      resolve(ok);
-    }
 
     const reader = proc.stdout.getReader();
 
@@ -217,33 +205,50 @@ async function spawnDaemon(
       try {
         const { value, done } = await reader.read();
         if (done) {
-          finish(false);
+          if (!resolved) {
+            resolved = true;
+            resolve(false);
+          }
           return;
         }
 
         const text = new TextDecoder().decode(value);
         if (text.includes('DAEMON_READY')) {
-          // Release stdout so the open pipe cannot keep the CLI alive after
-          // the result, and cannot fill up and stall the daemon.
-          void reader.cancel().catch(() => {});
-          proc.unref();
-          finish(true);
+          if (!resolved) {
+            resolved = true;
+            // Don't await the process, let it run detached
+            proc.unref();
+            resolve(true);
+          }
         } else {
           // Keep reading
           checkReady();
         }
       } catch {
-        finish(false);
+        if (!resolved) {
+          resolved = true;
+          resolve(false);
+        }
       }
     };
 
     checkReady();
 
+    // Timeout after 5 seconds (fast fallback to direct connection)
+    setTimeout(() => {
+      if (!resolved) {
+        resolved = true;
+        debug(`[daemon-client] Daemon spawn timeout for ${serverName}`);
+        resolve(false);
+      }
+    }, 5000);
+
     // Check for early exit
     proc.exited.then((code) => {
-      if (code !== 0) {
+      if (!resolved && code !== 0) {
+        resolved = true;
         debug(`[daemon-client] Daemon exited with code ${code}`);
-        finish(false);
+        resolve(false);
       }
     });
   });
