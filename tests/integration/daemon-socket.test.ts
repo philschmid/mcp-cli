@@ -16,6 +16,7 @@ import {
 import { sendDaemonRequest } from '../../src/daemon-client';
 import {
   FrameDecoder,
+  MAX_FRAME_BYTES,
   type WriteQueue,
   encodeMessage,
   enqueueFrame,
@@ -341,3 +342,55 @@ function writeAndReadFrames(
   }).catch((error) => finish(() => reject(error)));
   return promise;
 }
+
+describe('daemon unix socket near the frame cap', () => {
+  test(
+    'four concurrent frames at the cap arrive within the default IPC timeout',
+    async () => {
+      const path = socketPath('near-cap');
+      unlink(path);
+      let handlerCalls = 0;
+      const ipc = startDaemonIpcServer(
+        path,
+        async (data) => {
+          handlerCalls += 1;
+          const request = JSON.parse(data.toString('utf8')) as DaemonRequest;
+          const blob = request.args?.blob;
+          return {
+            id: request.id,
+            success: true,
+            data: typeof blob === 'string' ? blob.length : -1,
+          };
+        },
+        { label: 'near-cap' },
+      );
+      try {
+        const sampleId = 'near-0';
+        const overhead = encodeMessage(callRequest(sampleId, '')).length - 1;
+        const blobSize = MAX_FRAME_BYTES - overhead;
+        expect(blobSize).toBeGreaterThan(31 * 1024 * 1024);
+        const blob = 'a'.repeat(blobSize);
+        expect(encodeMessage(callRequest(sampleId, blob)).length - 1).toBe(
+          MAX_FRAME_BYTES,
+        );
+        const results = await Promise.all(
+          ['near-0', 'near-1', 'near-2', 'near-3'].map((id) =>
+            sendDaemonRequest(path, callRequest(id, blob)),
+          ),
+        );
+        expect(handlerCalls).toBe(4);
+        results.forEach((response, index) => {
+          expect(response).toEqual({
+            id: `near-${index}`,
+            success: true,
+            data: blobSize,
+          });
+        });
+      } finally {
+        ipc.stop();
+        unlink(path);
+      }
+    },
+    20000,
+  );
+});

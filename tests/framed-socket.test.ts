@@ -8,6 +8,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   FrameDecoder,
+  MAX_FRAME_BYTES,
   type WriteQueue,
   encodeMessage,
   enqueueFrame,
@@ -125,6 +126,27 @@ describe('FrameDecoder', () => {
       frames: [],
       overflow: false,
     });
+  });
+
+  test('reassembles a max-sized frame from 8192-byte chunks in one pass', () => {
+    const payload = Buffer.alloc(MAX_FRAME_BYTES + 1, 0x61);
+    payload[MAX_FRAME_BYTES] = 0x0a;
+    const decoder = new FrameDecoder();
+    const started = performance.now();
+    const frames: Buffer[] = [];
+    for (let offset = 0; offset < payload.length; offset += 8192) {
+      const result = decoder.push(payload.subarray(offset, offset + 8192));
+      expect(result.overflow).toBe(false);
+      frames.push(...result.frames);
+    }
+    const elapsed = performance.now() - started;
+    expect(frames).toHaveLength(1);
+    expect(Buffer.compare(frames[0], payload.subarray(0, MAX_FRAME_BYTES))).toBe(
+      0,
+    );
+    expect(decoder.bufferedBytes).toBe(0);
+    // Rescanning the cached prefix at this size takes well over a second.
+    expect(elapsed).toBeLessThan(750);
   });
 });
 

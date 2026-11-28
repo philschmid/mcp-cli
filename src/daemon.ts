@@ -59,6 +59,20 @@ interface PidFileContent {
   pid: number;
   configHash: string;
   startedAt: string;
+  /** Missing on daemons that predate newline framing. */
+  ipcVersion?: number;
+}
+
+/**
+ * Newline-delimited socket protocol. Older daemons parsed each chunk as a
+ * whole JSON value and cannot read or write these frames.
+ */
+export const DAEMON_IPC_VERSION = 1;
+
+export function isCurrentDaemonIpc(
+  info: { ipcVersion?: number } | null | undefined,
+): boolean {
+  return info?.ipcVersion === DAEMON_IPC_VERSION;
 }
 
 // ============================================================================
@@ -80,6 +94,7 @@ export function writePidFile(serverName: string, configHash: string): void {
     pid: process.pid,
     configHash,
     startedAt: new Date().toISOString(),
+    ipcVersion: DAEMON_IPC_VERSION,
   };
 
   writeFileSync(pidPath, JSON.stringify(content), { mode: 0o600 });

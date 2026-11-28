@@ -16,6 +16,7 @@ import {
 import {
   type DaemonRequest,
   type DaemonResponse,
+  isCurrentDaemonIpc,
   isProcessRunning,
   killProcess,
   readPidFile,
@@ -132,7 +133,10 @@ export async function sendDaemonRequest(
 /**
  * Check if daemon is running and has matching config
  */
-function isDaemonValid(serverName: string, config: ServerConfig): boolean {
+export function isDaemonValid(
+  serverName: string,
+  config: ServerConfig,
+): boolean {
   const socketPath = getSocketPath(serverName);
   const pidInfo = readPidFile(serverName);
 
@@ -145,6 +149,18 @@ function isDaemonValid(serverName: string, config: ServerConfig): boolean {
   // Check if process is actually running
   if (!isProcessRunning(pidInfo.pid)) {
     debug(`[daemon-client] Process ${pidInfo.pid} not running, cleaning up`);
+    removePidFile(serverName);
+    removeSocketFile(serverName);
+    return false;
+  }
+
+  // Pre-framing daemons have no ipcVersion. Their socket protocol is not
+  // compatible, so replace them instead of sending a framed request.
+  if (!isCurrentDaemonIpc(pidInfo)) {
+    debug(
+      `[daemon-client] IPC version mismatch for ${serverName}, replacing daemon`,
+    );
+    killProcess(pidInfo.pid);
     removePidFile(serverName);
     removeSocketFile(serverName);
     return false;

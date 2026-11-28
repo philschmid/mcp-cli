@@ -21,7 +21,14 @@ type FrameWriter = {
 
 export class FrameDecoder {
   private parts: Buffer[] = [];
+  private head = 0;
+  private headOffset = 0;
   private size = 0;
+  /** Live bytes already inspected and known not to contain LF. */
+  private scanned = 0;
+  /** Part index / offset of the first uninspected live byte. */
+  private scanPart = 0;
+  private scanOffset = 0;
 
   constructor(private readonly maxBytes: number = MAX_FRAME_BYTES) {}
 
@@ -36,15 +43,14 @@ export class FrameDecoder {
    */
   push(chunk: Uint8Array): { frames: Buffer[]; overflow: boolean } {
     if (chunk.byteLength === 0) return { frames: [], overflow: false };
-    const copy = Buffer.from(chunk);
-    this.parts.push(copy);
-    this.size += copy.length;
+    this.parts.push(Buffer.from(chunk));
+    this.size += chunk.byteLength;
     return this.drainFrames();
   }
 
   private drainFrames(): { frames: Buffer[]; overflow: boolean } {
     const frames: Buffer[] = [];
-    while (this.parts.length > 0) {
+    while (this.size > 0) {
       const newlineAt = this.findNewline();
       if (newlineAt < 0) {
         if (this.size > this.maxBytes) {
@@ -57,46 +63,82 @@ export class FrameDecoder {
         this.reset();
         return { frames, overflow: true };
       }
-      const frame = this.take(newlineAt);
-      this.discard(1);
+      const frame = this.finishFrame(newlineAt);
       if (frame.length > 0) frames.push(frame);
     }
+    this.reset();
     return { frames, overflow: false };
   }
 
   private reset(): void {
     this.parts = [];
+    this.head = 0;
+    this.headOffset = 0;
     this.size = 0;
+    this.scanned = 0;
+    this.scanPart = 0;
+    this.scanOffset = 0;
   }
 
+  /**
+   * Index of the next LF in the live buffer, or -1.
+   * The cursor only moves forward, so a frame split into 8192-byte
+   * socket chunks is scanned once. Rescanning the cached prefix is
+   * quadratic and blows the 5s IPC timeout near the 32MB cap.
+   */
   private findNewline(): number {
-    let offset = 0;
-    for (const part of this.parts) {
-      const index = part.indexOf(0x0a);
-      if (index !== -1) return offset + index;
-      offset += part.length;
+    let partIndex = this.scanPart;
+    let offsetInPart = this.scanOffset;
+    let local = 0;
+    while (partIndex < this.parts.length) {
+      const part = this.parts[partIndex];
+      if (offsetInPart >= part.length) {
+        partIndex += 1;
+        offsetInPart = 0;
+        continue;
+      }
+      const found = part.indexOf(0x0a, offsetInPart);
+      if (found !== -1) {
+        return this.scanned + local + (found - offsetInPart);
+      }
+      local += part.length - offsetInPart;
+      partIndex += 1;
+      offsetInPart = 0;
     }
+    this.scanned += local;
+    this.scanPart = partIndex;
+    this.scanOffset = 0;
     return -1;
   }
 
+  private finishFrame(newlineAt: number): Buffer {
+    const frame = newlineAt === 0 ? Buffer.alloc(0) : this.take(newlineAt);
+    this.discard(1);
+    if (this.head > 0) {
+      this.parts.splice(0, this.head);
+      this.head = 0;
+    }
+    this.scanned = 0;
+    this.scanPart = 0;
+    this.scanOffset = this.headOffset;
+    return frame;
+  }
+
   private take(n: number): Buffer {
-    if (n === 0) return Buffer.alloc(0);
     const out = Buffer.allocUnsafe(n);
     let filled = 0;
     while (filled < n) {
-      const part = this.parts[0];
-      if (!part) break;
+      const part = this.parts[this.head];
+      const available = part.length - this.headOffset;
       const need = n - filled;
-      if (part.length <= need) {
-        part.copy(out, filled);
-        filled += part.length;
-        this.size -= part.length;
-        this.parts.shift();
-      } else {
-        part.copy(out, filled, 0, need);
-        this.parts[0] = part.subarray(need);
-        this.size -= need;
-        filled += need;
+      const ncopy = available < need ? available : need;
+      part.copy(out, filled, this.headOffset, this.headOffset + ncopy);
+      filled += ncopy;
+      this.headOffset += ncopy;
+      this.size -= ncopy;
+      if (this.headOffset === part.length) {
+        this.head += 1;
+        this.headOffset = 0;
       }
     }
     return out;
@@ -104,14 +146,16 @@ export class FrameDecoder {
 
   private discard(n: number): void {
     let left = n;
-    while (left > 0 && this.parts.length > 0) {
-      const part = this.parts[0];
-      if (part.length <= left) {
-        left -= part.length;
-        this.size -= part.length;
-        this.parts.shift();
+    while (left > 0) {
+      const part = this.parts[this.head];
+      const available = part.length - this.headOffset;
+      if (available <= left) {
+        left -= available;
+        this.size -= available;
+        this.head += 1;
+        this.headOffset = 0;
       } else {
-        this.parts[0] = part.subarray(left);
+        this.headOffset += left;
         this.size -= left;
         left = 0;
       }

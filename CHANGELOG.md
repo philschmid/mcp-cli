@@ -5,6 +5,7 @@
 ### Fixed
 
 - **Daemon Unix socket framing** - Requests and responses are newline-delimited JSON and are reassembled when the kernel splits them. Partial writes continue from `drain`. Tool calls larger than the Unix socket buffer (8KB on macOS) no longer fail with `Invalid JSON` before reaching the MCP server. A single frame is capped at 32MB; a connection that closes mid-frame drops the partial message.
+- **Daemon IPC version** - Framing is a new socket protocol. A daemon started by an older CLI has no `ipcVersion` in its pid file; the next command stops that process and starts a replacement. Do not leave the old daemon running across this upgrade.
 
 ## [0.3.0] - 2026-01-22
 
