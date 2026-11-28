@@ -282,13 +282,37 @@ export function getSocketDir(): string {
 
 /**
  * Newline-delimited socket protocol. Daemons that predate it parsed each
- * chunk as one JSON value.
+ * chunk as one JSON value and, on exit, unlink the flat files
+ * `{socketDir}/{name}.sock` and `{socketDir}/{name}.pid`.
  *
- * Those processes unlink `{name}.sock` and `{name}.pid` on exit. This
- * generation must not publish its files under those names: a slow shutdown
- * would delete the replacement.
+ * Framed files are not those names. They live in `{socketDir}/ipc{version}/`
+ * and the filename is a fixed-width hash of the server name, not the name
+ * itself. Otherwise `getPidPath("alpha")` is `alpha.ipc1.pid`, which is also
+ * `getLegacyPidPath("alpha.ipc1")`: checking the latter sends SIGTERM to the
+ * former, and the old process's exit unlink deletes the new pid file.
+ * Embedding the raw name also makes an 88-byte server name bindable on the
+ * legacy path (110 bytes on this host) and `Failed to listen` on the framed
+ * path (121 bytes). `sockaddr_un.sun_path` is 104 bytes including NUL.
  */
 export const DAEMON_IPC_VERSION = 1;
+
+/**
+ * Directory for framed pid files and sockets. One extra path segment keeps
+ * them off the flat names a pre-framing daemon unlinks.
+ */
+export function getDaemonIpcDir(): string {
+  return join(getSocketDir(), `ipc${DAEMON_IPC_VERSION}`);
+}
+
+/**
+ * 128-bit id. Fixed width so the socket path stays within 103 bytes for any
+ * server name and any 32-bit pid (`/tmp/mcp-cli-{uid}/ipc1/{id}.{pid}.sock`).
+ */
+function daemonIpcId(serverName: string): string {
+  const hasher = new Bun.CryptoHasher('sha256');
+  hasher.update(serverName);
+  return hasher.digest('hex').slice(0, 32);
+}
 
 /**
  * Socket path of a pre-framing daemon. Still used to signal that process.
@@ -306,23 +330,18 @@ export function getLegacyPidPath(serverName: string): string {
 }
 
 /**
- * Get socket path for a specific server
- *
- * Includes the protocol generation and the daemon pid so one process's
- * exit unlink cannot remove another process's socket.
+ * Socket bound by one framed daemon process. The pid is in the filename so
+ * one process's exit unlink cannot remove another process's socket.
  */
 export function getSocketPath(serverName: string, pid: number): string {
-  return join(
-    getSocketDir(),
-    `${serverName}.ipc${DAEMON_IPC_VERSION}.${pid}.sock`,
-  );
+  return join(getDaemonIpcDir(), `${daemonIpcId(serverName)}.${pid}.sock`);
 }
 
 /**
- * Get PID file path for a specific server daemon
+ * Discovery record for the framed daemon of one server.
  */
 export function getPidPath(serverName: string): string {
-  return join(getSocketDir(), `${serverName}.ipc${DAEMON_IPC_VERSION}.pid`);
+  return join(getDaemonIpcDir(), `${daemonIpcId(serverName)}.pid`);
 }
 
 /**

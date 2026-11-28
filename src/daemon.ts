@@ -170,6 +170,28 @@ function readPidFileAt(pidPath: string): PidFileContent | null {
 }
 
 /**
+ * Remove a framed pid file when its process is gone. The filename is a hash,
+ * so the server name cannot be recovered from the directory listing; the
+ * record stores the socket path.
+ */
+export function releaseStalePidFile(pidPath: string): void {
+  const info = readPidFileAt(pidPath);
+  if (!info || isProcessRunning(info.pid)) {
+    return;
+  }
+  if (info.socketPath) {
+    removeSocketFile(info.socketPath);
+  }
+  try {
+    if (existsSync(pidPath)) {
+      unlinkSync(pidPath);
+    }
+  } catch {
+    // Ignore errors during cleanup
+  }
+}
+
+/**
  * Read a pre-framing pid file (`{name}.pid`, no ipc generation in the name).
  */
 export function readLegacyPidFile(serverName: string): PidFileContent | null {

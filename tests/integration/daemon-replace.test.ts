@@ -2,15 +2,19 @@
  * A pre-framing daemon unlinks `{name}.sock` and `{name}.pid` after SIGTERM,
  * and that handler can run after the replacement is already listening.
  * The framed socket must still accept a request once the old process exits.
+ * A pre-framing server named `{name}.ipc1` must not share that pid file:
+ * signaling it must not stop `{name}`, and its exit unlink must leave
+ * `{name}` discoverable through the pid file.
  *
  * IPC requests use the default 5s client timeout.
  */
 
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, unlinkSync, watch, writeFileSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import {
   type ServerConfig,
+  DAEMON_IPC_VERSION,
   getConfigHash,
   getLegacyPidPath,
   getLegacySocketPath,
@@ -21,6 +25,8 @@ import {
 import {
   type DaemonRequest,
   isProcessRunning,
+  readPidFile,
+  resolveDaemonSocketPath,
   startDaemonIpcServer,
   writePidFile,
 } from '../../src/daemon';
@@ -36,38 +42,26 @@ function unlink(path: string): void {
   }
 }
 
-function waitForReadyFile(path: string): Promise<void> {
-  if (existsSync(path)) return Promise.resolve();
-  const dir = dirname(path);
-  const base = basename(path);
-  const { promise, resolve, reject } = Promise.withResolvers<void>();
-  let settled = false;
-  const finish = (error?: Error) => {
-    if (settled) return;
-    settled = true;
-    watcher.close();
-    if (error) reject(error);
-    else resolve();
-  };
-  const watcher = watch(dir, (_, filename) => {
-    if (filename !== base || !existsSync(path)) return;
-    finish();
-  });
-  watcher.on('error', (error) => {
-    finish(error);
-  });
-  if (existsSync(path)) {
-    finish();
+async function waitForLegacyReady(
+  stdout: ReadableStream<Uint8Array>,
+): Promise<void> {
+  const reader = stdout.getReader();
+  const { value, done } = await reader.read();
+  reader.releaseLock();
+  if (done || !value) {
+    throw new Error('legacy daemon exited before ready');
   }
-  return promise;
+  const text = new TextDecoder().decode(value);
+  if (!text.includes('ready')) {
+    throw new Error(`legacy daemon was not ready: ${text}`);
+  }
 }
 
 const oldDaemonScript = `
-import { unlinkSync, writeFileSync } from 'node:fs';
+import { unlinkSync } from 'node:fs';
 const sock = process.env.LEGACY_SOCK;
 const pid = process.env.LEGACY_PID;
-const ready = process.env.READY_FILE;
-if (!sock || !pid || !ready) process.exit(2);
+if (!sock || !pid) process.exit(2);
 // Delayed unlink has to run on this process's clock. A fake timer in the
 // parent cannot postpone another process's SIGTERM handler.
 process.on('SIGTERM', () => {
@@ -77,7 +71,7 @@ process.on('SIGTERM', () => {
     process.exit(0);
   }, 400);
 });
-writeFileSync(ready, 'ready');
+console.log('ready');
 setInterval(() => {}, 1000000);
 `;
 
@@ -87,7 +81,6 @@ describe('daemon replacement', () => {
     const legacySock = getLegacySocketPath(name);
     const legacyPid = getLegacyPidPath(name);
     const framed = getSocketPath(name, process.pid);
-    const ready = `${getSocketDir()}/${name}.ready`;
     mkdirSync(getSocketDir(), { recursive: true, mode: 0o700 });
 
     const proc = Bun.spawn(['bun', '-e', oldDaemonScript], {
@@ -95,15 +88,14 @@ describe('daemon replacement', () => {
         ...process.env,
         LEGACY_SOCK: legacySock,
         LEGACY_PID: legacyPid,
-        READY_FILE: ready,
       },
-      stdout: 'ignore',
-      stderr: 'pipe',
+      stdout: 'pipe',
+      stderr: 'ignore',
     });
 
     let ipc: { stop: () => void } | null = null;
     try {
-      await waitForReadyFile(ready);
+      await waitForLegacyReady(proc.stdout);
 
       writeFileSync(
         legacyPid,
@@ -144,8 +136,11 @@ describe('daemon replacement', () => {
       expect(existsSync(legacySock)).toBe(false);
       expect(existsSync(legacyPid)).toBe(false);
       expect(existsSync(framed)).toBe(true);
+      expect(existsSync(getPidPath(name))).toBe(true);
+      const info = readPidFile(name);
+      if (!info) throw new Error('framed pid file missing after legacy exit');
 
-      const second = await sendDaemonRequest(framed, {
+      const second = await sendDaemonRequest(resolveDaemonSocketPath(name, info), {
         id: 'second',
         type: 'callTool',
         toolName: 'comment',
@@ -156,7 +151,98 @@ describe('daemon replacement', () => {
     } finally {
       ipc?.stop();
       proc.kill();
-      unlink(ready);
+      unlink(legacySock);
+      unlink(legacyPid);
+      unlink(framed);
+      unlink(getPidPath(name));
+    }
+  }, 15000);
+
+  test('a legacy server named {name}.ipc1 does not hide the framed server', async () => {
+    const name = `review-alpha-${process.pid}-${Date.now()}`;
+    const legacyName = `${name}.ipc${DAEMON_IPC_VERSION}`;
+    const legacySock = getLegacySocketPath(legacyName);
+    const legacyPid = getLegacyPidPath(legacyName);
+    const holder = Bun.spawn(['sleep', '60'], {
+      stdout: 'ignore',
+      stderr: 'ignore',
+    });
+    const framed = getSocketPath(name, holder.pid);
+    mkdirSync(getSocketDir(), { recursive: true, mode: 0o700 });
+    mkdirSync(dirname(framed), { recursive: true, mode: 0o700 });
+
+    const proc = Bun.spawn(['bun', '-e', oldDaemonScript], {
+      env: {
+        ...process.env,
+        LEGACY_SOCK: legacySock,
+        LEGACY_PID: legacyPid,
+      },
+      stdout: 'pipe',
+      stderr: 'ignore',
+    });
+
+    let ipc: { stop: () => void } | null = null;
+    try {
+      await waitForLegacyReady(proc.stdout);
+      writeFileSync(
+        legacyPid,
+        JSON.stringify({
+          pid: proc.pid,
+          configHash: getConfigHash(config),
+          startedAt: new Date().toISOString(),
+        }),
+      );
+      writeFileSync(legacySock, '');
+
+      ipc = startDaemonIpcServer(framed, async (data) => {
+        const request = JSON.parse(data.toString('utf8')) as DaemonRequest;
+        return {
+          id: request.id,
+          success: true,
+          data: request.args?.blob ?? null,
+        };
+      });
+      writeFileSync(
+        getPidPath(name),
+        JSON.stringify({
+          pid: holder.pid,
+          configHash: getConfigHash(config),
+          startedAt: new Date().toISOString(),
+          ipcVersion: DAEMON_IPC_VERSION,
+          socketPath: framed,
+        }),
+      );
+
+      expect(getPidPath(name)).not.toBe(legacyPid);
+      expect(isDaemonValid(legacyName, config)).toBe(false);
+      expect(isProcessRunning(holder.pid)).toBe(true);
+      expect(readPidFile(name)?.pid).toBe(holder.pid);
+
+      const code = await proc.exited;
+      expect(code).toBe(0);
+      expect(existsSync(legacyPid)).toBe(false);
+      expect(existsSync(legacySock)).toBe(false);
+      expect(existsSync(getPidPath(name))).toBe(true);
+      expect(isDaemonValid(name, config)).toBe(true);
+
+      const info = readPidFile(name);
+      if (!info) throw new Error('framed pid file missing after legacy exit');
+      const blob = 'y'.repeat(120_000);
+      const response = await sendDaemonRequest(
+        resolveDaemonSocketPath(name, info),
+        {
+          id: 'rediscover',
+          type: 'callTool',
+          toolName: 'comment',
+          args: { blob },
+        },
+      );
+      expect(response.success).toBe(true);
+      expect(response.data).toBe(blob);
+    } finally {
+      ipc?.stop();
+      proc.kill();
+      holder.kill();
       unlink(legacySock);
       unlink(legacyPid);
       unlink(framed);

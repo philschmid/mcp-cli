@@ -5,12 +5,12 @@
  */
 
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import {
-  DAEMON_IPC_VERSION,
   type ServerConfig,
   debug,
   getConfigHash,
+  getDaemonIpcDir,
   getSocketDir,
 } from './config.js';
 import {
@@ -22,6 +22,7 @@ import {
   readLegacyPidFile,
   readPidFile,
   releaseDaemonFiles,
+  releaseStalePidFile,
   removeLegacyDaemonFiles,
   removePidFile,
   resolveDaemonSocketPath,
@@ -389,6 +390,15 @@ export async function getDaemonConnection(
 }
 
 /**
+ * Server name of a flat `{name}.pid` in the socket directory.
+ * `alpha.ipc1.pid` is the pre-framing record for `alpha.ipc1`, not the
+ * framed record for `alpha` (those live under `ipc1/`).
+ */
+export function legacyServerNameFromPidFile(file: string): string {
+  return basename(file).slice(0, -'.pid'.length);
+}
+
+/**
  * Clean up any orphaned daemon processes and sockets
  * Call this on CLI startup
  */
@@ -400,30 +410,19 @@ export async function cleanupOrphanedDaemons(): Promise<void> {
   }
 
   try {
+    const ipcDir = getDaemonIpcDir();
+    if (existsSync(ipcDir)) {
+      const current = await Array.fromAsync(new Bun.Glob('*.pid').scan(ipcDir));
+      for (const file of current) {
+        releaseStalePidFile(join(ipcDir, basename(file)));
+      }
+    }
+
+    // Top-level `{name}.pid` files are pre-framing daemons. A name that
+    // ends in `.ipc1` is still one of those flat files, not a framed record.
     const files = await Array.fromAsync(new Bun.Glob('*.pid').scan(socketDir));
-    const currentSuffix = `.ipc${DAEMON_IPC_VERSION}.pid`;
-
     for (const file of files) {
-      if (file.endsWith(currentSuffix)) {
-        const serverName = file.slice(0, -currentSuffix.length);
-        const pidInfo = readPidFile(serverName);
-
-        if (pidInfo && !isProcessRunning(pidInfo.pid)) {
-          debug(`[daemon-client] Cleaning up orphaned daemon: ${serverName}`);
-          releaseDaemonFiles(
-            serverName,
-            pidInfo.pid,
-            resolveDaemonSocketPath(serverName, pidInfo),
-          );
-        }
-        continue;
-      }
-
-      if (/\.ipc\d+\.pid$/.test(file)) {
-        continue;
-      }
-
-      const serverName = file.slice(0, -'.pid'.length);
+      const serverName = legacyServerNameFromPidFile(file);
       const legacy = readLegacyPidFile(serverName);
       if (legacy && !isProcessRunning(legacy.pid)) {
         debug(

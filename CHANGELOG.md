@@ -5,7 +5,7 @@
 ### Fixed
 
 - **Daemon Unix socket framing** - Requests and responses are newline-delimited JSON and are reassembled when the kernel splits them. Partial writes continue from `drain`. Tool calls larger than the Unix socket buffer (8KB on macOS) no longer fail with `Invalid JSON` before reaching the MCP server. A single frame is capped at 32MB; a connection that closes mid-frame drops the partial message.
-- **Daemon IPC paths** - Framed daemons listen on `/tmp/mcp-cli-{uid}/{server}.ipc1.{pid}.sock` and record `{server}.ipc1.pid`. Pre-framing daemons still delete `{server}.sock` and `{server}.pid` when they exit, so those names are no longer reused. A slow shutdown cannot remove the replacement socket. The next command signals the old process to exit; stopping it by hand is not required.
+- **Daemon IPC paths** - Framed daemons keep pid files and sockets in `/tmp/mcp-cli-{uid}/ipc1/`, named by a fixed-width hash of the server name plus the process id on the socket. Pre-framing daemons still delete only `{server}.sock` and `{server}.pid`. A server named `alpha.ipc1` no longer shares a pid file with server `alpha`, and an 88-byte server name still fits in a Unix socket path. The next command signals the old process to exit; stopping it by hand is not required.
 
 ## [0.3.0] - 2026-01-22
 

@@ -6,8 +6,10 @@
 
 import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { basename, dirname } from 'node:path';
 import {
   type ServerConfig,
+  getDaemonIpcDir,
   getConfigHash,
   getLegacyPidPath,
   getLegacySocketPath,
@@ -24,14 +26,21 @@ import {
   removeLegacyDaemonFiles,
   removePidFile,
   removeSocketFile,
+  releaseStalePidFile,
+  startDaemonIpcServer,
   writePidFile,
 } from '../src/daemon';
-import { isDaemonValid } from '../src/daemon-client';
+import {
+  isDaemonValid,
+  legacyServerNameFromPidFile,
+  sendDaemonRequest,
+} from '../src/daemon-client';
 
 const config: ServerConfig = { command: 'true', args: ['ipc-version-test'] };
 
 function ensureSocketDir(): void {
   mkdirSync(getSocketDir(), { recursive: true, mode: 0o700 });
+  mkdirSync(getDaemonIpcDir(), { recursive: true, mode: 0o700 });
 }
 
 describe('daemon ipc version', () => {
@@ -50,6 +59,24 @@ describe('daemon ipc version', () => {
     expect(getSocketPath(name, 10)).not.toBe(getLegacySocketPath(name));
     expect(getPidPath(name)).not.toBe(getLegacyPidPath(name));
     expect(getSocketPath(name, 10)).not.toBe(getSocketPath(name, 11));
+  });
+
+  test('framed pid files stay out of the legacy flat namespace', () => {
+    const name = 'review-alpha';
+    const legacyName = `${name}.ipc${DAEMON_IPC_VERSION}`;
+    expect(getLegacyPidPath(legacyName)).not.toBe(getPidPath(name));
+    expect(getLegacySocketPath(legacyName)).not.toBe(getSocketPath(name, 10));
+    expect(getPidPath(name)).not.toBe(getPidPath(legacyName));
+    expect(dirname(getPidPath(name))).toBe(getDaemonIpcDir());
+    expect(dirname(getLegacyPidPath(legacyName))).toBe(getSocketDir());
+    expect(basename(getPidPath(name))).toMatch(/^[0-9a-f]{32}\.pid$/);
+    expect(getPidPath(name)).not.toContain(name);
+
+    const longName = 'n'.repeat(88);
+    const longSocket = getSocketPath(longName, 12345);
+    expect(longSocket.length).toBeLessThanOrEqual(103);
+    expect(longSocket.length).toBe(getSocketPath('n'.repeat(400), 12345).length);
+    expect(getLegacySocketPath(longName).length).toBeGreaterThan(103);
   });
 
   test('writePidFile records the current ipc version and socket', () => {
@@ -190,6 +217,103 @@ describe('daemon ipc version', () => {
       proc.kill();
       removePidFile(name);
       removeSocketFile(socketPath);
+    }
+  });
+
+  test('an 88-byte server name still accepts a framed request', async () => {
+    const name = `L${'n'.repeat(87)}`;
+    expect(name.length).toBe(88);
+    const socketPath = getSocketPath(name, process.pid);
+    expect(socketPath.length).toBeLessThanOrEqual(103);
+    expect(getLegacySocketPath(name).length).toBeGreaterThan(socketPath.length);
+    ensureSocketDir();
+    const ipc = startDaemonIpcServer(socketPath, async (data) => {
+      const request = JSON.parse(data.toString('utf8')) as { id: string };
+      return { id: request.id, success: true, data: 'pong' };
+    });
+    try {
+      const response = await sendDaemonRequest(socketPath, {
+        id: 'long-name',
+        type: 'ping',
+      });
+      expect(response.success).toBe(true);
+      expect(response.data).toBe('pong');
+    } finally {
+      ipc.stop();
+      removeSocketFile(socketPath);
+    }
+  });
+
+  test('orphan cleanup uses the hashed pid file, not the server name', async () => {
+    const name = `review-alpha-${process.pid}-${Date.now()}`;
+    const legacyName = `${name}.ipc${DAEMON_IPC_VERSION}`;
+    expect(legacyServerNameFromPidFile(`${legacyName}.pid`)).toBe(legacyName);
+    expect(legacyServerNameFromPidFile(`/tmp/${legacyName}.pid`)).toBe(
+      legacyName,
+    );
+    const stale = Bun.spawn(['sleep', '60'], {
+      stdout: 'ignore',
+      stderr: 'ignore',
+    });
+    const live = Bun.spawn(['sleep', '60'], {
+      stdout: 'ignore',
+      stderr: 'ignore',
+    });
+    const staleSocket = getSocketPath(name, stale.pid);
+    const liveSocket = getSocketPath(`${name}-live`, live.pid);
+    try {
+      ensureSocketDir();
+      writeFileSync(staleSocket, '');
+      writeFileSync(
+        getPidPath(name),
+        JSON.stringify({
+          pid: stale.pid,
+          configHash: 'stale',
+          startedAt: new Date().toISOString(),
+          ipcVersion: DAEMON_IPC_VERSION,
+          socketPath: staleSocket,
+        }),
+      );
+      writeFileSync(liveSocket, '');
+      writeFileSync(
+        getPidPath(`${name}-live`),
+        JSON.stringify({
+          pid: live.pid,
+          configHash: 'live',
+          startedAt: new Date().toISOString(),
+          ipcVersion: DAEMON_IPC_VERSION,
+          socketPath: liveSocket,
+        }),
+      );
+      writeFileSync(
+        getLegacyPidPath(legacyName),
+        JSON.stringify({
+          pid: live.pid,
+          configHash: 'legacy',
+          startedAt: new Date().toISOString(),
+        }),
+      );
+      writeFileSync(getLegacySocketPath(legacyName), '');
+
+      stale.kill();
+      await stale.exited;
+      releaseStalePidFile(getPidPath(name));
+      releaseStalePidFile(getPidPath(`${name}-live`));
+
+      expect(existsSync(getPidPath(name))).toBe(false);
+      expect(existsSync(staleSocket)).toBe(false);
+      expect(existsSync(getPidPath(`${name}-live`))).toBe(true);
+      expect(isProcessRunning(live.pid)).toBe(true);
+      expect(existsSync(getLegacyPidPath(legacyName))).toBe(true);
+      expect(existsSync(getLegacySocketPath(legacyName))).toBe(true);
+    } finally {
+      stale.kill();
+      live.kill();
+      removePidFile(name);
+      removePidFile(`${name}-live`);
+      removeSocketFile(staleSocket);
+      removeSocketFile(liveSocket);
+      removeLegacyDaemonFiles(legacyName);
     }
   });
 });
