@@ -20,10 +20,13 @@ import {
   listTools,
 } from './client.js';
 import {
+  DAEMON_IPC_VERSION,
   type ServerConfig,
   debug,
   getConfigHash,
   getDaemonTimeoutMs,
+  getLegacyPidPath,
+  getLegacySocketPath,
   getPidPath,
   getSocketDir,
   getSocketPath,
@@ -61,18 +64,31 @@ interface PidFileContent {
   startedAt: string;
   /** Missing on daemons that predate newline framing. */
   ipcVersion?: number;
+  /** Absolute socket path this process bound. */
+  socketPath?: string;
 }
 
 /**
  * Newline-delimited socket protocol. Older daemons parsed each chunk as a
  * whole JSON value and cannot read or write these frames.
  */
-export const DAEMON_IPC_VERSION = 1;
+export { DAEMON_IPC_VERSION };
 
 export function isCurrentDaemonIpc(
   info: { ipcVersion?: number } | null | undefined,
 ): boolean {
   return info?.ipcVersion === DAEMON_IPC_VERSION;
+}
+
+/**
+ * Socket a pid file points at. Falls back to the path this generation would
+ * have bound for that pid.
+ */
+export function resolveDaemonSocketPath(
+  serverName: string,
+  info: { pid: number; socketPath?: string },
+): string {
+  return info.socketPath ?? getSocketPath(serverName, info.pid);
 }
 
 // ============================================================================
@@ -82,7 +98,11 @@ export function isCurrentDaemonIpc(
 /**
  * Write PID file with config hash for stale detection
  */
-export function writePidFile(serverName: string, configHash: string): void {
+export function writePidFile(
+  serverName: string,
+  configHash: string,
+  socketPath = getSocketPath(serverName, process.pid),
+): void {
   const pidPath = getPidPath(serverName);
   const dir = dirname(pidPath);
 
@@ -95,6 +115,7 @@ export function writePidFile(serverName: string, configHash: string): void {
     configHash,
     startedAt: new Date().toISOString(),
     ipcVersion: DAEMON_IPC_VERSION,
+    socketPath,
   };
 
   writeFileSync(pidPath, JSON.stringify(content), { mode: 0o600 });
@@ -104,18 +125,7 @@ export function writePidFile(serverName: string, configHash: string): void {
  * Read PID file content
  */
 export function readPidFile(serverName: string): PidFileContent | null {
-  const pidPath = getPidPath(serverName);
-
-  if (!existsSync(pidPath)) {
-    return null;
-  }
-
-  try {
-    const content = readFileSync(pidPath, 'utf-8');
-    return JSON.parse(content);
-  } catch {
-    return null;
-  }
+  return readPidFileAt(getPidPath(serverName));
 }
 
 /**
@@ -133,16 +143,85 @@ export function removePidFile(serverName: string): void {
 }
 
 /**
- * Remove socket file
+ * Remove one socket file. Pass the path this process bound, never a shared
+ * name another daemon may have replaced.
  */
-export function removeSocketFile(serverName: string): void {
-  const socketPath = getSocketPath(serverName);
+export function removeSocketFile(socketPath: string): void {
   try {
     if (existsSync(socketPath)) {
       unlinkSync(socketPath);
     }
   } catch {
     // Ignore errors during cleanup
+  }
+}
+
+function readPidFileAt(pidPath: string): PidFileContent | null {
+  if (!existsSync(pidPath)) {
+    return null;
+  }
+
+  try {
+    const content = readFileSync(pidPath, 'utf-8');
+    return JSON.parse(content);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read a pre-framing pid file (`{name}.pid`, no ipc generation in the name).
+ */
+export function readLegacyPidFile(serverName: string): PidFileContent | null {
+  return readPidFileAt(getLegacyPidPath(serverName));
+}
+
+/**
+ * Delete only the pre-framing socket and pid names.
+ */
+export function removeLegacyDaemonFiles(serverName: string): void {
+  removeSocketFile(getLegacySocketPath(serverName));
+  const pidPath = getLegacyPidPath(serverName);
+  try {
+    if (existsSync(pidPath)) {
+      unlinkSync(pidPath);
+    }
+  } catch {
+    // Ignore errors during cleanup
+  }
+}
+
+/**
+ * Signal a pre-framing daemon to exit. Do not unlink its files here: that
+ * process deletes `{name}.sock` and `{name}.pid` itself, and those names
+ * must not be the live framed socket.
+ */
+export function stopLegacyDaemon(serverName: string): void {
+  const info = readLegacyPidFile(serverName);
+  if (!info) {
+    return;
+  }
+
+  if (isProcessRunning(info.pid)) {
+    killProcess(info.pid);
+    return;
+  }
+
+  removeLegacyDaemonFiles(serverName);
+}
+
+/**
+ * Drop this process's socket, and its pid file only while it still names
+ * this pid. A replacement that already published its own pid keeps that file.
+ */
+export function releaseDaemonFiles(
+  serverName: string,
+  ownerPid: number,
+  socketPath: string,
+): void {
+  removeSocketFile(socketPath);
+  if (readPidFile(serverName)?.pid === ownerPid) {
+    removePidFile(serverName);
   }
 }
 
@@ -311,7 +390,7 @@ export async function runDaemon(
   serverName: string,
   config: ServerConfig,
 ): Promise<void> {
-  const socketPath = getSocketPath(serverName);
+  const socketPath = getSocketPath(serverName, process.pid);
   const configHash = getConfigHash(config);
   const timeoutMs = getDaemonTimeoutMs();
 
@@ -348,9 +427,8 @@ export async function runDaemon(
       ipc = null;
     }
 
-    // Clean up files
-    removeSocketFile(serverName);
-    removePidFile(serverName);
+    // Only this process's socket. The pid file may already name a replacement.
+    releaseDaemonFiles(serverName, process.pid, socketPath);
 
     debug(`[daemon:${serverName}] Cleanup complete`);
   };
@@ -384,11 +462,12 @@ export async function runDaemon(
     mkdirSync(socketDir, { recursive: true, mode: 0o700 });
   }
 
-  // Remove stale socket if exists
-  removeSocketFile(serverName);
+  // Drop a leftover file from a previous process that reused this pid.
+  // Never unlink another live daemon's socket.
+  removeSocketFile(socketPath);
 
   // Write PID file
-  writePidFile(serverName, configHash);
+  writePidFile(serverName, configHash, socketPath);
 
   // Connect to MCP server
   try {

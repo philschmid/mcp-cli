@@ -7,11 +7,11 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  DAEMON_IPC_VERSION,
   type ServerConfig,
   debug,
   getConfigHash,
   getSocketDir,
-  getSocketPath,
 } from './config.js';
 import {
   type DaemonRequest,
@@ -19,9 +19,13 @@ import {
   isCurrentDaemonIpc,
   isProcessRunning,
   killProcess,
+  readLegacyPidFile,
   readPidFile,
+  releaseDaemonFiles,
+  removeLegacyDaemonFiles,
   removePidFile,
-  removeSocketFile,
+  resolveDaemonSocketPath,
+  stopLegacyDaemon,
 } from './daemon.js';
 import {
   FrameDecoder,
@@ -137,8 +141,12 @@ export function isDaemonValid(
   serverName: string,
   config: ServerConfig,
 ): boolean {
-  const socketPath = getSocketPath(serverName);
   const pidInfo = readPidFile(serverName);
+
+  // A pre-framing daemon unlinks `{name}.sock` and `{name}.pid` when it
+  // finishes exiting. Signal it and leave those names alone. Framed daemons
+  // do not bind them, so the late unlink cannot delete the replacement.
+  stopLegacyDaemon(serverName);
 
   // No PID file = no daemon
   if (!pidInfo) {
@@ -149,20 +157,23 @@ export function isDaemonValid(
   // Check if process is actually running
   if (!isProcessRunning(pidInfo.pid)) {
     debug(`[daemon-client] Process ${pidInfo.pid} not running, cleaning up`);
-    removePidFile(serverName);
-    removeSocketFile(serverName);
+    releaseDaemonFiles(
+      serverName,
+      pidInfo.pid,
+      resolveDaemonSocketPath(serverName, pidInfo),
+    );
     return false;
   }
 
   // Pre-framing daemons have no ipcVersion. Their socket protocol is not
-  // compatible, so replace them instead of sending a framed request.
+  // compatible, so replace them instead of sending a framed request. Do not
+  // unlink here: the exit handler of a daemon that still uses the shared
+  // names would delete the replacement if we had bound there.
   if (!isCurrentDaemonIpc(pidInfo)) {
     debug(
       `[daemon-client] IPC version mismatch for ${serverName}, replacing daemon`,
     );
     killProcess(pidInfo.pid);
-    removePidFile(serverName);
-    removeSocketFile(serverName);
     return false;
   }
 
@@ -173,16 +184,16 @@ export function isDaemonValid(
       `[daemon-client] Config hash mismatch for ${serverName}, killing old daemon`,
     );
     killProcess(pidInfo.pid);
-    removePidFile(serverName);
-    removeSocketFile(serverName);
     return false;
   }
 
-  // Check if socket exists
+  const socketPath = resolveDaemonSocketPath(serverName, pidInfo);
   if (!existsSync(socketPath)) {
     debug(`[daemon-client] Socket missing for ${serverName}, cleaning up`);
     killProcess(pidInfo.pid);
-    removePidFile(serverName);
+    if (readPidFile(serverName)?.pid === pidInfo.pid) {
+      removePidFile(serverName);
+    }
     return false;
   }
 
@@ -278,8 +289,6 @@ export async function getDaemonConnection(
   serverName: string,
   config: ServerConfig,
 ): Promise<DaemonConnection | null> {
-  const socketPath = getSocketPath(serverName);
-
   // Check if valid daemon exists
   if (!isDaemonValid(serverName, config)) {
     // Spawn new daemon
@@ -293,8 +302,13 @@ export async function getDaemonConnection(
     await new Promise((r) => setTimeout(r, 100));
   }
 
+  const pidInfo = readPidFile(serverName);
+  const socketPath = pidInfo
+    ? resolveDaemonSocketPath(serverName, pidInfo)
+    : null;
+
   // Verify socket exists
-  if (!existsSync(socketPath)) {
+  if (!socketPath || !existsSync(socketPath)) {
     debug(`[daemon-client] Socket not found after spawn for ${serverName}`);
     return null;
   }
@@ -387,15 +401,35 @@ export async function cleanupOrphanedDaemons(): Promise<void> {
 
   try {
     const files = await Array.fromAsync(new Bun.Glob('*.pid').scan(socketDir));
+    const currentSuffix = `.ipc${DAEMON_IPC_VERSION}.pid`;
 
     for (const file of files) {
-      const serverName = file.replace('.pid', '');
-      const pidInfo = readPidFile(serverName);
+      if (file.endsWith(currentSuffix)) {
+        const serverName = file.slice(0, -currentSuffix.length);
+        const pidInfo = readPidFile(serverName);
 
-      if (pidInfo && !isProcessRunning(pidInfo.pid)) {
-        debug(`[daemon-client] Cleaning up orphaned daemon: ${serverName}`);
-        removePidFile(serverName);
-        removeSocketFile(serverName);
+        if (pidInfo && !isProcessRunning(pidInfo.pid)) {
+          debug(`[daemon-client] Cleaning up orphaned daemon: ${serverName}`);
+          releaseDaemonFiles(
+            serverName,
+            pidInfo.pid,
+            resolveDaemonSocketPath(serverName, pidInfo),
+          );
+        }
+        continue;
+      }
+
+      if (/\.ipc\d+\.pid$/.test(file)) {
+        continue;
+      }
+
+      const serverName = file.slice(0, -'.pid'.length);
+      const legacy = readLegacyPidFile(serverName);
+      if (legacy && !isProcessRunning(legacy.pid)) {
+        debug(
+          `[daemon-client] Cleaning up orphaned legacy daemon: ${serverName}`,
+        );
+        removeLegacyDaemonFiles(serverName);
       }
     }
   } catch {

@@ -446,7 +446,7 @@ By default, the CLI uses **lazy-spawn connection pooling** to avoid repeated MCP
                                │
                                ▼
 ┌────────────────────────────────────────────────────────────────────┐
-│ Check: /tmp/mcp-cli-{uid}/server.sock exists?                      │
+│ Check: /tmp/mcp-cli-{uid}/server.ipc1.<pid>.sock?                  │
 └────────────────────────────────────────────────────────────────────┘
          │                                    │
          │ NO                                 │ YES

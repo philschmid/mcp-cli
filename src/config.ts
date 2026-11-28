@@ -281,17 +281,48 @@ export function getSocketDir(): string {
 }
 
 /**
- * Get socket path for a specific server
+ * Newline-delimited socket protocol. Daemons that predate it parsed each
+ * chunk as one JSON value.
+ *
+ * Those processes unlink `{name}.sock` and `{name}.pid` on exit. This
+ * generation must not publish its files under those names: a slow shutdown
+ * would delete the replacement.
  */
-export function getSocketPath(serverName: string): string {
+export const DAEMON_IPC_VERSION = 1;
+
+/**
+ * Socket path of a pre-framing daemon. Still used to signal that process.
+ * Do not bind a framed daemon here.
+ */
+export function getLegacySocketPath(serverName: string): string {
   return join(getSocketDir(), `${serverName}.sock`);
+}
+
+/**
+ * Pid file of a pre-framing daemon.
+ */
+export function getLegacyPidPath(serverName: string): string {
+  return join(getSocketDir(), `${serverName}.pid`);
+}
+
+/**
+ * Get socket path for a specific server
+ *
+ * Includes the protocol generation and the daemon pid so one process's
+ * exit unlink cannot remove another process's socket.
+ */
+export function getSocketPath(serverName: string, pid: number): string {
+  return join(
+    getSocketDir(),
+    `${serverName}.ipc${DAEMON_IPC_VERSION}.${pid}.sock`,
+  );
 }
 
 /**
  * Get PID file path for a specific server daemon
  */
 export function getPidPath(serverName: string): string {
-  return join(getSocketDir(), `${serverName}.pid`);
+  return join(getSocketDir(), `${serverName}.ipc${DAEMON_IPC_VERSION}.pid`);
 }
 
 /**
