@@ -281,17 +281,69 @@ export function getSocketDir(): string {
 }
 
 /**
- * Get socket path for a specific server
+ * Newline-delimited socket protocol. Daemons that predate it parsed each
+ * chunk as one JSON value and, on exit, unlink the flat files
+ * `{socketDir}/{name}.sock` and `{socketDir}/{name}.pid`.
+ *
+ * Framed files are not those names. They live in `{socketDir}/ipc{version}/`
+ * and the filename is a fixed-width hash of the server name, not the name
+ * itself. Otherwise `getPidPath("alpha")` is `alpha.ipc1.pid`, which is also
+ * `getLegacyPidPath("alpha.ipc1")`, and the old process's exit unlink
+ * deletes the new pid file. This version does not signal the pid recorded
+ * in a pre-framing file.
+ * Embedding the raw name also makes an 88-byte server name bindable on the
+ * legacy path (110 bytes on this host) and `Failed to listen` on the framed
+ * path (121 bytes). `sockaddr_un.sun_path` is 104 bytes including NUL.
  */
-export function getSocketPath(serverName: string): string {
+export const DAEMON_IPC_VERSION = 1;
+
+/**
+ * Directory for framed pid files and sockets. One extra path segment keeps
+ * them off the flat names a pre-framing daemon unlinks.
+ */
+export function getDaemonIpcDir(): string {
+  return join(getSocketDir(), `ipc${DAEMON_IPC_VERSION}`);
+}
+
+/**
+ * 128-bit id. Fixed width so the socket path stays within 103 bytes for any
+ * server name and any 32-bit pid (`/tmp/mcp-cli-{uid}/ipc1/{id}.{pid}.sock`).
+ */
+function daemonIpcId(serverName: string): string {
+  const hasher = new Bun.CryptoHasher('sha256');
+  hasher.update(serverName);
+  return hasher.digest('hex').slice(0, 32);
+}
+
+/**
+ * Socket path of a pre-framing daemon. That process unlinks only this name
+ * on exit. This version does not signal the recorded pid. Do not bind a
+ * framed daemon here.
+ */
+export function getLegacySocketPath(serverName: string): string {
   return join(getSocketDir(), `${serverName}.sock`);
 }
 
 /**
- * Get PID file path for a specific server daemon
+ * Pid file of a pre-framing daemon.
+ */
+export function getLegacyPidPath(serverName: string): string {
+  return join(getSocketDir(), `${serverName}.pid`);
+}
+
+/**
+ * Socket bound by one framed daemon process. The pid is in the filename so
+ * one process's exit unlink cannot remove another process's socket.
+ */
+export function getSocketPath(serverName: string, pid: number): string {
+  return join(getDaemonIpcDir(), `${daemonIpcId(serverName)}.${pid}.sock`);
+}
+
+/**
+ * Discovery record for the framed daemon of one server.
  */
 export function getPidPath(serverName: string): string {
-  return join(getSocketDir(), `${serverName}.pid`);
+  return join(getDaemonIpcDir(), `${daemonIpcId(serverName)}.pid`);
 }
 
 /**
