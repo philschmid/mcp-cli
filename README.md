@@ -48,10 +48,18 @@ Create `mcp_servers.json` in your current directory or `~/.config/mcp/`:
     },
     "deepwiki": {
       "url": "https://mcp.deepwiki.com/mcp"
+    },
+    "floo": {
+      "url": "https://api.getfloo.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${FLOO_KEY}"
+      }
     }
   }
 }
 ```
+
+The `floo` entry connects to Floo, a platform for building and running production web apps with your agent (hosting, Postgres, auth, scheduled jobs and storage, managed through MCP, 40 tools). Set `FLOO_KEY` to your Floo API key, or sign in with OAuth. See https://getfloo.com/docs/guides/mcp for details.
 
 ### 3. Discover available tools
 
