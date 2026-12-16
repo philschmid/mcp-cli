@@ -370,7 +370,7 @@ Options:
 
 Output:
   mcp-cli/info/grep        Human-readable text to stdout
-  call                     Raw JSON to stdout (for piping)
+  call                     Text blocks, or JSON if there is no text
   Errors                   Always to stderr
 
 Examples:
