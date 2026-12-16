@@ -2,8 +2,7 @@
  * Call command - Execute a tool with arguments
  *
  * Output behavior:
- * - Default: Raw text content to stdout (CLI-friendly)
- * - With --json: Full JSON response to stdout
+ * - Print text blocks directly, or the full result as JSON when there is no text
  * - Errors always go to stderr
  */
 
@@ -29,7 +28,7 @@ import {
   toolExecutionError,
   toolNotFoundError,
 } from '../errors.js';
-import { formatJson, formatToolResult } from '../output.js';
+import { formatToolResult } from '../output.js';
 
 export interface CallOptions {
   target: string; // "server/tool"
@@ -161,8 +160,6 @@ export async function callCommand(options: CallOptions): Promise<void> {
   try {
     const result = await connection.callTool(toolName, args);
 
-    // Extract text content from MCP response for CLI-friendly output
-    // Uses formatToolResult which extracts text from MCP content array
     console.log(formatToolResult(result));
   } catch (error) {
     // Try to get available tools for better error message

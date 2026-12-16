@@ -146,6 +146,11 @@ describe('output', () => {
       expect(output).toContain('Part 2');
     });
 
+    test('keeps the envelope for structured-only results', () => {
+      const result = { content: [], structuredContent: { count: 2 } };
+      expect(JSON.parse(formatToolResult(result))).toEqual(result);
+    });
+
     test('falls back to JSON for non-text content', () => {
       const result = { data: [1, 2, 3] };
       const output = formatToolResult(result);

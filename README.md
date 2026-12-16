@@ -6,7 +6,7 @@ A lightweight, Bun-based CLI for interacting with [MCP (Model Context Protocol)]
 
 - 🪶 **Lightweight** - Minimal dependencies, fast startup
 - 📦 **Single Binary** - Compile to standalone executable via `bun build --compile`
-- 🔧 **Shell-Friendly** - JSON output for call, pipes with `jq`, chaining support
+- 🔧 **Shell-Friendly** - Pipe text directly or transform JSON with `jq`
 - 🤖 **Agent-Optimized** - Designed for AI coding agents (Gemini CLI, Claude Code, etc.)
 - 🔌 **Universal** - Supports both stdio and HTTP MCP servers
 - ⚡ **Connection Pooling** - Lazy-spawn daemon keeps connections warm (60s idle timeout)
@@ -189,12 +189,16 @@ Input Schema:
 
 #### Call a Tool
 
+`call` prints nonempty text blocks directly, separated by newlines. When
+there is no text, it prints the full result as JSON. Choose the next
+command based on the output of your tool.
+
 ```bash
 # With inline JSON
 $ mcp-cli call github search_repositories '{"query": "mcp server", "per_page": 5}'
 
-# JSON output is default for call command
-$ mcp-cli call github search_repositories '{"query": "mcp"}' | jq '.content[0].text'
+# A text result is ready for grep
+$ mcp-cli call filesystem read_file '{"path":"./README.md"}' | grep -F "Usage"
 
 # Read JSON from stdin (no '-' needed!)
 $ echo '{"path": "./README.md"}' | mcp-cli call filesystem read_file
@@ -222,55 +226,38 @@ jq -n '{query: "mcp", filters: ["active", "starred"]}' | mcp-cli call github sea
 
 #### Advanced Chaining Examples
 
-Chain multiple MCP calls together using pipes and shell tools:
+For a tool that returns one path per line, read the output directly.
+Use `jq --arg` to encode each path, including spaces and quotes.
 
 ```bash
-# 1. Search and read: Find files matching pattern, then read the first one
-mcp-cli call filesystem search_files '{"path": "src/", "pattern": "*.ts"}' \
-  | jq -r '.content[0].text | split("\n")[0]' \
-  | xargs -I {} mcp-cli call filesystem read_file '{"path": "{}"}'
-
-# 2. Process multiple results: Read all matching files
-mcp-cli call filesystem search_files '{"path": ".", "pattern": "*.md"}' \
-  | jq -r '.content[0].text | split("\n")[]' \
-  | while read file; do
-      echo "=== $file ==="
-      mcp-cli call filesystem read_file "{\"path\": \"$file\"}" | jq -r '.content[0].text'
-    done
-
-# 3. Extract and transform: Get repo info, extract URLs
-mcp-cli call github search_repositories '{"query": "mcp server", "per_page": 5}' \
-  | jq -r '.content[0].text | fromjson | .items[].html_url'
-
-# 4. Conditional execution: Check file exists before reading
-mcp-cli call filesystem list_directory '{"path": "."}' \
-  | jq -e '.content[0].text | contains("README.md")' \
-  && mcp-cli call filesystem read_file '{"path": "./README.md"}'
-
-# 5. Save output to file
-mcp-cli call github get_file_contents '{"owner": "user", "repo": "project", "path": "src/main.ts"}' \
-  | jq -r '.content[0].text' > main.ts
-
-# 6. Error handling in scripts
-if result=$(mcp-cli call filesystem read_file '{"path": "./config.json"}' 2>/dev/null); then
-  echo "$result" | jq '.content[0].text | fromjson'
-else
-  echo "File not found, using defaults"
-fi
-
-# 7. Aggregate results from multiple servers
-{
-  mcp-cli call github search_repositories '{"query": "mcp", "per_page": 3}'
-  mcp-cli call filesystem list_directory '{"path": "./src"}'
-} | jq -s '.'
+mcp-cli call filesystem search_files '{"path": ".", "pattern": "*.md"}' |
+  while IFS= read -r file; do
+    jq -n --arg path "$file" '{path: $path}' |
+      mcp-cli call filesystem read_file
+  done
 ```
 
-**Tips for chaining:**
-- Use `jq -r` for raw output (no quotes)
-- Use `jq -e` for conditional checks (exit code 1 if false)
-- Use `2>/dev/null` to suppress errors when testing
-- Use `| jq -s '.'` to combine multiple JSON outputs
+When the text is JSON, pass it directly to `jq`.
 
+```bash
+mcp-cli call filesystem read_file '{"path": "./package.json"}' | jq -r '.name'
+```
+
+For structured-only results, read the JSON envelope. This example assumes
+a local [hSUM alpha.4](https://github.com/burkan2/hSUM#quickstart) server
+named `hsum` running `hsum mcp` in an indexed disposable checkout of
+mcp-cli. Search for the output formatter and reopen the first passage.
+The second call reads its arguments from stdin and runs only if the
+search returned a citation.
+
+```bash
+set -o pipefail
+args=$(mcp-cli call hsum evidence_search '{"query":"\"export function formatToolResult\"","limit":1}' |
+  jq -ce '.structuredContent.results[0].citation_uri // empty |
+    {citation_uri: ., verify_source_hash: true}') &&
+  printf '%s\n' "$args" | mcp-cli call hsum evidence_get |
+  jq -er '.structuredContent.content'
+```
 
 ## Configuration
 
